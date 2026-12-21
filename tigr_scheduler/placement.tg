@@ -1,0 +1,216 @@
+"""Cache-aware placement: the `score(task, node_report, cache_state) ->
+list[{name, value_ms}]` hook of contracts/v1/task-lifecycle.md section 6 and
+the docs/01 section 6 cost
+
+    cost = queue_ms + load_ms + infer_ms + transfer_ms + thermal_penalty + failure_risk
+
+All terms are integer milliseconds (no floats, so the components can be
+recorded in the hashed-free `placement.cost_components`). The weights are
+folded into the `CostModel` per-unit rates; calibrating them from EWMA and
+benchmark data is out of scope here.
+
+The cache state decides `load_ms` and `transfer_ms`:
+- `HOT`/`WARM`: resident and validated, nothing to load or fetch;
+- `LOADING`: half of a cold load is assumed left;
+- `COLD`: a local load of `weight_bytes`;
+- `ABSENT`/`DOWNLOADING`/`ERROR`/`EVICTING`: a fetch plus a load.
+
+`choose` runs `admit` (hard filters) on every node, scores the admitted
+ones and takes the minimum total; ties go to the lower `node_id`.
+`round_robin_pick` is the naive cache-blind baseline used in tests.
+"""
+
+from tigr_wire.errors import WireError, no_error, wire_error
+from tigr_scheduler.model import TaskSpec, CostComponent
+from tigr_scheduler.node import NodeReport
+from tigr_scheduler.lease import LeaseTable
+from tigr_scheduler.quota import QuotaPolicy, AdmitContext, admit, thermal_rank
+
+MIB: int = 1048576
+
+COST_QUEUE: str = "queue_ms"
+COST_LOAD: str = "load_ms"
+COST_INFER: str = "infer_ms"
+COST_TRANSFER: str = "transfer_ms"
+COST_THERMAL: str = "thermal_penalty"
+COST_FAILURE: str = "failure_risk"
+
+
+def mib_ceil(n: int) -> int:
+    """Bytes to MiB, rounded up."""
+    if n <= 0:
+        return 0
+    return (n + MIB - 1) // MIB
+
+
+class CostModel:
+    """Per-unit rates (ms) for the cost terms."""
+    queue_item_ms: int
+    active_lease_ms: int
+    infer_ms: int
+    load_ms_per_mib: int
+    fetch_ms_per_mib: int
+    thermal_step_ms: int
+    unknown_thermal_rank: int
+    failure_ms: int
+
+    def __init__(self) -> None:
+        self.queue_item_ms = 200
+        self.active_lease_ms = 500
+        self.infer_ms = 1000
+        self.load_ms_per_mib = 20
+        self.fetch_ms_per_mib = 80
+        self.thermal_step_ms = 300
+        self.unknown_thermal_rank = 2
+        self.failure_ms = 1000
+
+
+def score(task: TaskSpec, node: NodeReport, cache_state: str, node_active: int, recent_failures: int, cost: CostModel) -> list[CostComponent]:
+    """The section 6 `score` hook: one component per docs/01 cost term."""
+    out: list[CostComponent] = []
+    q: int = node.load.queue_depth * cost.queue_item_ms + node_active * cost.active_lease_ms
+    mib: int = mib_ceil(task.reservation.weight_bytes)
+    load: int = 0
+    transfer: int = 0
+    if cache_state == "HOT" or cache_state == "WARM":
+        load = 0
+    elif cache_state == "LOADING":
+        load = (mib * cost.load_ms_per_mib) // 2
+    elif cache_state == "COLD":
+        load = mib * cost.load_ms_per_mib
+    else:
+        load = mib * cost.load_ms_per_mib
+        transfer = mib * cost.fetch_ms_per_mib
+    rank: int = thermal_rank(node.thermal.status)
+    if rank < 0:
+        rank = cost.unknown_thermal_rank
+    thermal: int = rank * cost.thermal_step_ms
+    risk: int = recent_failures * cost.failure_ms
+    c1: CostComponent = CostComponent(COST_QUEUE, q)
+    out.append(c1)
+    c2: CostComponent = CostComponent(COST_LOAD, load)
+    out.append(c2)
+    c3: CostComponent = CostComponent(COST_INFER, cost.infer_ms)
+    out.append(c3)
+    c4: CostComponent = CostComponent(COST_TRANSFER, transfer)
+    out.append(c4)
+    c5: CostComponent = CostComponent(COST_THERMAL, thermal)
+    out.append(c5)
+    c6: CostComponent = CostComponent(COST_FAILURE, risk)
+    out.append(c6)
+    return out
+
+
+def total_ms(components: list[CostComponent]) -> int:
+    """Sum of the component values."""
+    t: int = 0
+    i: int = 0
+    while i < len(components):
+        t = t + components[i].value_ms
+        i += 1
+    return t
+
+
+def admit_context(table: LeaseTable, node_id: str, tenant: str) -> AdmitContext:
+    """The ledger values `admit` needs for (node, tenant)."""
+    return AdmitContext(table.reserved_bytes_on(node_id), table.lanes_on(node_id), table.active_on(node_id), table.tenant_bytes(tenant), table.tenant_active(tenant))
+
+
+class Placement:
+    """`choose` result. `node_index < 0` means no node was admitted; `err` is
+    then the most actionable rejection (capacity/thermal before capability)."""
+    node_index: int
+    node_id: str
+    cache_state: str
+    total_ms: int
+    components: list[CostComponent]
+    err: WireError
+    rejected: int
+
+    def __init__(self) -> None:
+        self.node_index = -1
+        self.node_id = ""
+        self.cache_state = ""
+        self.total_ms = 0
+        self.components = []
+        self.err = no_error()
+        self.rejected = 0
+
+
+def _copy_components(cs: list[CostComponent]) -> list[CostComponent]:
+    out: list[CostComponent] = []
+    i: int = 0
+    while i < len(cs):
+        c: CostComponent = CostComponent(cs[i].name, cs[i].value_ms)
+        out.append(c)
+        i += 1
+    return out
+
+
+def choose(task: TaskSpec, nodes: list[NodeReport], failures: list[int], avoid: list[str], table: LeaseTable, policy: QuotaPolicy, cost: CostModel) -> Placement:
+    """Pick the admitted node with the lowest total cost. `failures[i]` is
+    the recent failure count of `nodes[i]`; nodes named in `avoid` (for
+    example the node a retry must not reuse) are skipped."""
+    p: Placement = Placement()
+    capacity_err: WireError = no_error()
+    other_err: WireError = no_error()
+    i: int = 0
+    while i < len(nodes):
+        skip: bool = False
+        a: int = 0
+        while a < len(avoid):
+            if avoid[a] == nodes[i].node_id:
+                skip = True
+            a += 1
+        if skip:
+            p.rejected = p.rejected + 1
+            if other_err.ok():
+                other_err = wire_error("CAPABILITY_UNVERIFIED", "node.avoided")
+        else:
+            ctx: AdmitContext = admit_context(table, nodes[i].node_id, task.tenant)
+            e: WireError = admit(task, nodes[i], ctx, policy)
+            if not e.ok():
+                p.rejected = p.rejected + 1
+                if e.category == "CAPACITY":
+                    if capacity_err.ok():
+                        capacity_err = wire_error(e.code, e.detail)
+                elif other_err.ok():
+                    other_err = wire_error(e.code, e.detail)
+            else:
+                state: str = nodes[i].cache_state_of(task.artifact.weights_digest)
+                fails: int = 0
+                if i < len(failures):
+                    fails = failures[i]
+                comps: list[CostComponent] = score(task, nodes[i], state, ctx.node_active, fails, cost)
+                t: int = total_ms(comps)
+                better: bool = p.node_index < 0 or t < p.total_ms or (t == p.total_ms and nodes[i].node_id < p.node_id)
+                if better:
+                    p.node_index = i
+                    p.node_id = nodes[i].node_id
+                    p.cache_state = state
+                    p.total_ms = t
+                    p.components = _copy_components(comps)
+        i += 1
+    if p.node_index < 0:
+        if not capacity_err.ok():
+            p.err = wire_error(capacity_err.code, capacity_err.detail)
+        elif not other_err.ok():
+            p.err = wire_error(other_err.code, other_err.detail)
+        else:
+            p.err = wire_error("NO_CAPACITY", "no.nodes")
+    return p
+
+
+def round_robin_pick(cursor: int, task: TaskSpec, nodes: list[NodeReport], table: LeaseTable, policy: QuotaPolicy) -> int:
+    """Naive cache-blind baseline: the first admitted node at or after
+    `cursor` (mod len). Returns its index or -1."""
+    n: int = len(nodes)
+    k: int = 0
+    while k < n:
+        i: int = (cursor + k) % n
+        ctx: AdmitContext = admit_context(table, nodes[i].node_id, task.tenant)
+        e: WireError = admit(task, nodes[i], ctx, policy)
+        if e.ok():
+            return i
+        k += 1
+    return -1

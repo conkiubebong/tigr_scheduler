@@ -1,0 +1,194 @@
+"""The `prefetch(forecast) -> list[MODEL_PREPARE]` and
+`evict_candidates(node) -> list[ArtifactKey]` hooks of
+contracts/v1/task-lifecycle.md section 6.
+
+Prefetch rules (section 6, docs/01 section 5):
+- `target_state` is only `COLD` (fetch) or `WARM` (load); `HOT` is never
+  commanded.
+- Prefetch never preempts a running lease and never takes memory reserved for
+  active work: a WARM load needs `observed_available - ledger_reserved - guard
+  - already planned` to cover the weights.
+- Speculative work goes only to nodes that are eligible for the forecast task
+  (capability.md section 4), available, not throttling and at or below the
+  thermal threshold; `UNKNOWN` thermal is skipped for speculative work.
+- The output is bounded by `max_prefetches`; per artifact the number of
+  resident replicas is bounded by `max_replicas`.
+
+Eviction candidates exclude pinned and active models: only `WARM` or `COLD`
+entries with `active_refs == 0` and `pins == 0`, oldest use first. Those
+are the only states in which `MODEL_EVICT` can succeed (EVICTING requires
+reservations, fences and pins to be zero).
+"""
+
+from tigr_wire.errors import WireError
+from tigr_scheduler.model import TaskSpec
+from tigr_scheduler.node import NodeReport, AVAILABILITY_AVAILABLE
+from tigr_scheduler.lease import LeaseTable
+from tigr_scheduler.quota import QuotaPolicy, eligibility, thermal_rank
+
+
+class Forecast:
+    """Expected demand per task template (from the queue and the planner)."""
+    tasks: list[TaskSpec]
+    demand: list[int]
+
+    def __init__(self) -> None:
+        self.tasks = []
+        self.demand = []
+
+    def add(self, task: TaskSpec, demand: int) -> None:
+        """Record `demand` expected tasks shaped like `task` (copied)."""
+        t: TaskSpec = task.clone()
+        self.tasks.append(t)
+        self.demand.append(demand)
+
+
+class PrepareCmd:
+    """One `MODEL_PREPARE` to send: `artifact digest`, `target_state`
+    (`COLD`|`WARM`) and the bytes it reserves on the node."""
+    node_id: str
+    digest: str
+    target_state: str
+    reserved_bytes: int
+
+    def __init__(self, node_id: str, digest: str, target_state: str, reserved_bytes: int) -> None:
+        self.node_id = node_id
+        self.digest = digest
+        self.target_state = target_state
+        self.reserved_bytes = reserved_bytes
+
+
+def _resident(state: str) -> bool:
+    return state == "WARM" or state == "HOT" or state == "LOADING"
+
+
+def _speculative_ok(task: TaskSpec, node: NodeReport, policy: QuotaPolicy) -> bool:
+    """Hard filters for speculative work: eligibility, availability, thermal."""
+    e: WireError = eligibility(task, node, policy)
+    if not e.ok():
+        return False
+    if node.load.availability != AVAILABILITY_AVAILABLE:
+        return False
+    if node.thermal.throttling:
+        return False
+    rank: int = thermal_rank(node.thermal.status)
+    if rank < 0 or rank > policy.max_thermal_rank:
+        return False
+    return True
+
+
+def _order_by_demand(demand: list[int]) -> list[int]:
+    """Indices of `demand`, highest first (stable)."""
+    idx: list[int] = []
+    i: int = 0
+    while i < len(demand):
+        idx.append(i)
+        i += 1
+    j: int = 1
+    while j < len(idx):
+        key: int = idx[j]
+        k: int = j - 1
+        while k >= 0 and demand[idx[k]] < demand[key]:
+            idx[k + 1] = idx[k]
+            k = k - 1
+        idx[k + 1] = key
+        j += 1
+    return idx
+
+
+def prefetch(forecast: Forecast, nodes: list[NodeReport], table: LeaseTable, policy: QuotaPolicy, max_prefetches: int, max_replicas: int) -> list[PrepareCmd]:
+    """Plan at most `max_prefetches` MODEL_PREPARE commands for the forecast."""
+    cmds: list[PrepareCmd] = []
+    planned_bytes: list[int] = []
+    n0: int = 0
+    while n0 < len(nodes):
+        planned_bytes.append(0)
+        n0 += 1
+    order: list[int] = _order_by_demand(forecast.demand)
+    oi: int = 0
+    while oi < len(order) and len(cmds) < max_prefetches:
+        f: int = order[oi]
+        digest: str = forecast.tasks[f].artifact.weights_digest
+        wbytes: int = forecast.tasks[f].reservation.weight_bytes
+        sbytes: int = forecast.tasks[f].reservation.storage_bytes
+        if sbytes <= 0:
+            sbytes = wbytes
+        want: int = forecast.demand[f]
+        if want > max_replicas:
+            want = max_replicas
+        have: int = 0
+        i: int = 0
+        while i < len(nodes):
+            if _resident(nodes[i].cache_state_of(digest)) and _speculative_ok(forecast.tasks[f], nodes[i], policy):
+                have = have + 1
+            i += 1
+        planned_here: list[str] = []
+        progress: bool = True
+        while have < want and len(cmds) < max_prefetches and progress:
+            progress = False
+            best: int = -1
+            best_rank: int = 0
+            j: int = 0
+            while j < len(nodes):
+                already: bool = False
+                p: int = 0
+                while p < len(planned_here):
+                    if planned_here[p] == nodes[j].node_id:
+                        already = True
+                    p += 1
+                st: str = nodes[j].cache_state_of(digest)
+                if not already and not _resident(st) and st != "DOWNLOADING" and _speculative_ok(forecast.tasks[f], nodes[j], policy):
+                    rank: int = 0
+                    if st == "COLD":
+                        avail: int = nodes[j].memory.available_bytes
+                        free: int = avail - table.reserved_bytes_on(nodes[j].node_id) - policy.memory_guard_bytes - planned_bytes[j]
+                        if avail >= 0 and free >= wbytes:
+                            rank = 2
+                    elif st == "ABSENT":
+                        sf: int = nodes[j].memory.storage_free_bytes
+                        if sf >= sbytes:
+                            rank = 1
+                    if rank > best_rank:
+                        best = j
+                        best_rank = rank
+                j += 1
+            if best >= 0:
+                progress = True
+                planned_here.append(nodes[best].node_id)
+                if best_rank == 2:
+                    c: PrepareCmd = PrepareCmd(nodes[best].node_id, digest, "WARM", wbytes)
+                    cmds.append(c)
+                    planned_bytes[best] = planned_bytes[best] + wbytes
+                    have = have + 1
+                else:
+                    c2: PrepareCmd = PrepareCmd(nodes[best].node_id, digest, "COLD", sbytes)
+                    cmds.append(c2)
+        oi += 1
+    return cmds
+
+
+def evict_candidates(node: NodeReport) -> list[str]:
+    """Digests on `node` that may be evicted: WARM or COLD, no active
+    reservation, no pin; the longest unused first."""
+    ds: list[str] = []
+    ages: list[int] = []
+    i: int = 0
+    while i < len(node.cache):
+        st: str = node.cache[i].state
+        if (st == "WARM" or st == "COLD") and node.cache[i].active_refs == 0 and node.cache[i].pins == 0:
+            ds.append(node.cache[i].digest)
+            ages.append(node.cache[i].last_use_age_ms)
+        i += 1
+    j: int = 1
+    while j < len(ds):
+        kd: str = ds[j]
+        ka: int = ages[j]
+        k: int = j - 1
+        while k >= 0 and ages[k] < ka:
+            ds[k + 1] = ds[k]
+            ages[k + 1] = ages[k]
+            k = k - 1
+        ds[k + 1] = kd
+        ages[k + 1] = ka
+        j += 1
+    return ds

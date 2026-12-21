@@ -1,0 +1,12 @@
+{
+  "name": "tigr_scheduler",
+  "description": "Coordinator scheduling logic for TANN v1: leases with fences and epochs, reservation ledger, bounded admission, cache-aware placement, prefetch/evict hooks, bounded retry, thermal and memory quotas.",
+  "summary": "Single-process scheduler core over tigr_wire errors and tigr_modelcache cache states.",
+  "domain": "networking",
+  "use_when": "Place tasks on workers by verified capability and cache state, fence stale results, and apply admission backpressure.",
+  "keywords": ["scheduler", "lease", "fence", "placement", "admission", "cache"],
+  "imports": ["tigr_scheduler"],
+  "latest": "",
+  "versions": {},
+  "verified_targets": []
+}

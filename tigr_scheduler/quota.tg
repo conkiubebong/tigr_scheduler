@@ -1,0 +1,205 @@
+"""The `admit(task, node_report) -> ok | Error` hook of
+contracts/v1/task-lifecycle.md section 6: hard filters only.
+
+1. Eligibility, capability.md section 4 rules 1-4: the running target, every
+   required and implied feature, at least one backend candidate and every
+   imported module must be `VERIFIED` on the node (after the section 5
+   commit downgrade). A failure is `CAPABILITY_UNVERIFIED` with detail
+   `<target|feature|module|backend>.<status lowercase>`.
+2. Availability: a draining or quarantined node takes no new work.
+3. Thermal quota: status above `max_thermal_rank`, or throttling, refuses
+   with `THERMAL`. `UNKNOWN` is never treated as `NONE`: it is admitted only
+   while the node has fewer than `unknown_thermal_max_active` active leases.
+4. Memory quota: `observed_available - ledger_reserved - guard` must cover
+   the whole reservation, else `NO_CAPACITY/mem.reserve`. Unmeasured memory
+   is refused when `require_measured_memory` is set (the default).
+5. Lanes and storage (storage only when the model must be fetched).
+6. Tenant quota: bytes and active leases per tenant.
+
+The thermal and memory values come from the node report or from an injected
+sample (`NodeReport.apply_telemetry`). Real device telemetry is task C02;
+this module is the admission logic only.
+"""
+
+from tigr_wire.errors import WireError, no_error, wire_error
+from tigr_scheduler.model import TaskSpec, in_list
+from tigr_scheduler.node import NodeReport, CLAIM_TARGET, CLAIM_FEATURE, CLAIM_MODULE, CLAIM_BACKEND, AVAILABILITY_AVAILABLE, status_lower
+
+THERMAL_ORDER: list[str] = ["NONE", "LIGHT", "MODERATE", "SEVERE", "CRITICAL"]
+
+
+def thermal_rank(status: str) -> int:
+    """0 (NONE) .. 4 (CRITICAL); -1 for UNKNOWN or any unknown spelling."""
+    i: int = 0
+    while i < len(THERMAL_ORDER):
+        if THERMAL_ORDER[i] == status:
+            return i
+        i += 1
+    return -1
+
+
+class QuotaPolicy:
+    """Admission thresholds. Defaults: LIGHT is the hottest admitted status,
+    throttling refuses, UNKNOWN thermal admits one lease at a time, memory
+    must be measured, no tenant limit (-1)."""
+    max_thermal_rank: int
+    reject_throttling: bool
+    unknown_thermal_max_active: int
+    memory_guard_bytes: int
+    require_measured_memory: bool
+    tenant_max_bytes: int
+    tenant_max_active: int
+    implied_features: list[str]
+
+    def __init__(self) -> None:
+        self.max_thermal_rank = 1
+        self.reject_throttling = True
+        self.unknown_thermal_max_active = 1
+        self.memory_guard_bytes = 0
+        self.require_measured_memory = True
+        self.tenant_max_bytes = -1
+        self.tenant_max_active = -1
+        self.implied_features = []
+
+
+class AdmitContext:
+    """Ledger values the coordinator holds for one (node, tenant) pair."""
+    node_reserved_bytes: int
+    node_lanes: int
+    node_active: int
+    tenant_bytes: int
+    tenant_active: int
+
+    def __init__(self, node_reserved_bytes: int, node_lanes: int, node_active: int, tenant_bytes: int, tenant_active: int) -> None:
+        self.node_reserved_bytes = node_reserved_bytes
+        self.node_lanes = node_lanes
+        self.node_active = node_active
+        self.tenant_bytes = tenant_bytes
+        self.tenant_active = tenant_active
+
+
+def _feature_error(node: NodeReport, name: str) -> WireError:
+    st: str = node.claim_status(CLAIM_FEATURE, name)
+    if st != "VERIFIED":
+        return wire_error("CAPABILITY_UNVERIFIED", "feature." + status_lower(st))
+    return no_error()
+
+
+def eligibility(task: TaskSpec, node: NodeReport, policy: QuotaPolicy) -> WireError:
+    """capability.md section 4 rules 1-4. `no_error()` if the node may run the task."""
+    tst: str = node.claim_status(CLAIM_TARGET, node.running_target)
+    if tst != "VERIFIED":
+        return wire_error("CAPABILITY_UNVERIFIED", "target." + status_lower(tst))
+    i: int = 0
+    while i < len(task.needs.required_features):
+        fe: WireError = _feature_error(node, task.needs.required_features[i])
+        if not fe.ok():
+            return fe
+        i += 1
+    j: int = 0
+    while j < len(policy.implied_features):
+        if not in_list(policy.implied_features[j], task.needs.required_features):
+            ie: WireError = _feature_error(node, policy.implied_features[j])
+            if not ie.ok():
+                return ie
+        j += 1
+    if len(task.needs.backend_candidates) > 0:
+        best: str = ""
+        b: int = 0
+        while b < len(task.needs.backend_candidates):
+            bst: str = node.claim_status(CLAIM_BACKEND, task.needs.backend_candidates[b])
+            if bst == "VERIFIED":
+                best = "VERIFIED"
+            elif best == "":
+                best = bst
+            b += 1
+        if best != "VERIFIED":
+            return wire_error("CAPABILITY_UNVERIFIED", "backend." + status_lower(best))
+    m: int = 0
+    while m < len(task.needs.required_modules):
+        mst: str = node.claim_status(CLAIM_MODULE, task.needs.required_modules[m])
+        if mst != "VERIFIED":
+            return wire_error("CAPABILITY_UNVERIFIED", "module." + status_lower(mst))
+        m += 1
+    return no_error()
+
+
+def thermal_check(node: NodeReport, ctx: AdmitContext, policy: QuotaPolicy) -> WireError:
+    """The thermal part of `admit`."""
+    rank: int = thermal_rank(node.thermal.status)
+    if rank < 0:
+        if ctx.node_active >= policy.unknown_thermal_max_active:
+            return wire_error("THERMAL", "thermal.unknown")
+    elif rank > policy.max_thermal_rank:
+        return wire_error("THERMAL", "thermal." + status_lower_thermal(node.thermal.status))
+    if policy.reject_throttling and node.thermal.throttling:
+        return wire_error("THERMAL", "thermal.throttling")
+    return no_error()
+
+
+def status_lower_thermal(status: str) -> str:
+    """Lowercase thermal status for an Error detail."""
+    if status == "LIGHT":
+        return "light"
+    if status == "MODERATE":
+        return "moderate"
+    if status == "SEVERE":
+        return "severe"
+    if status == "CRITICAL":
+        return "critical"
+    if status == "NONE":
+        return "none"
+    return "unknown"
+
+
+def memory_check(task: TaskSpec, node: NodeReport, ctx: AdmitContext, policy: QuotaPolicy) -> WireError:
+    """The memory, lane and storage part of `admit`."""
+    need: int = task.reservation.memory_bytes()
+    avail: int = node.memory.available_bytes
+    if avail < 0:
+        if policy.require_measured_memory:
+            return wire_error("NO_CAPACITY", "mem.unmeasured")
+    else:
+        free: int = avail - ctx.node_reserved_bytes - policy.memory_guard_bytes
+        if need > free:
+            return wire_error("NO_CAPACITY", "mem.reserve")
+    if ctx.node_lanes + task.reservation.lanes > node.load.lanes_total:
+        return wire_error("NO_CAPACITY", "lanes")
+    state: str = node.cache_state_of(task.artifact.weights_digest)
+    must_fetch: bool = state == "ABSENT" or state == "ERROR" or state == "EVICTING"
+    if must_fetch and task.reservation.storage_bytes > 0:
+        sf: int = node.memory.storage_free_bytes
+        if sf < 0:
+            if policy.require_measured_memory:
+                return wire_error("NO_CAPACITY", "storage.unmeasured")
+        elif task.reservation.storage_bytes > sf:
+            return wire_error("NO_CAPACITY", "storage")
+    return no_error()
+
+
+def tenant_check(task: TaskSpec, ctx: AdmitContext, policy: QuotaPolicy) -> WireError:
+    """Per-tenant resource quota."""
+    if policy.tenant_max_active >= 0 and ctx.tenant_active + 1 > policy.tenant_max_active:
+        return wire_error("NO_CAPACITY", "quota.tenant_leases")
+    if policy.tenant_max_bytes >= 0 and ctx.tenant_bytes + task.reservation.memory_bytes() > policy.tenant_max_bytes:
+        return wire_error("NO_CAPACITY", "quota.tenant_bytes")
+    return no_error()
+
+
+def admit(task: TaskSpec, node: NodeReport, ctx: AdmitContext, policy: QuotaPolicy) -> WireError:
+    """The section 6 `admit` hook: every hard filter in order; the first failure wins."""
+    e1: WireError = eligibility(task, node, policy)
+    if not e1.ok():
+        return e1
+    if node.load.availability != AVAILABILITY_AVAILABLE:
+        return wire_error("NO_CAPACITY", "node." + node.load.availability)
+    e2: WireError = thermal_check(node, ctx, policy)
+    if not e2.ok():
+        return e2
+    e3: WireError = memory_check(task, node, ctx, policy)
+    if not e3.ok():
+        return e3
+    e4: WireError = tenant_check(task, ctx, policy)
+    if not e4.ok():
+        return e4
+    return no_error()

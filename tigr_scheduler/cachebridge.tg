@@ -1,0 +1,28 @@
+"""Bridge from a worker's real tigr_modelcache `ModelCache` to the
+scheduler's `NodeReport.cache` view (CacheState of contracts/v1/wire.md
+section 5.1).
+
+tigr_modelcache sets only `ABSENT`, `DOWNLOADING`, `COLD`, `EVICTING` and
+`ERROR`; the resident states `LOADING`, `WARM` and `HOT` belong to the
+worker. So the worker passes its resident state in, and it is accepted only
+over a checksum-verified `COLD` copy: a model the local cache does not hold
+verified can never be reported WARM or HOT. `pins` is the cache's real
+`refcount` (pinned entries are never eviction candidates).
+"""
+
+from tigr_modelcache import ModelCache, CACHE_COLD, CACHE_LOADING, CACHE_WARM, CACHE_HOT
+from tigr_scheduler.node import NodeReport
+
+
+def sync_node_cache(node: NodeReport, mc: ModelCache, digest: str, resident_state: str, active_refs: int, resident_bytes: int, last_use_age_ms: int) -> str:
+    """Write the node's `cache[]` entry for `digest` from `mc`. Returns the
+    state recorded."""
+    state: str = mc.state_of(digest)
+    resident: bool = resident_state == CACHE_LOADING or resident_state == CACHE_WARM or resident_state == CACHE_HOT
+    if state == CACHE_COLD and resident:
+        state = resident_state
+    refs: int = active_refs
+    if state != CACHE_HOT:
+        refs = 0
+    node.set_cache(digest, state, refs, mc.refcount(digest), resident_bytes, last_use_age_ms)
+    return state

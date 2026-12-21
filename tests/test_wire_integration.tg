@@ -1,0 +1,169 @@
+"""tigr_scheduler over the real tigr_wire layer and the real contract fixtures:
+
+1. A real TASK_RESULT envelope (contracts/v1/fixtures/valid/
+   envelope_task_result_success.json) is decoded and validated by
+   tigr_wire.parse_envelope in an established coordinator Session, then fed
+   to the scheduler's lease matching. The fixture's own lease (lease-12,
+   fence 14) was never granted here, so it is STALE; the same envelope with
+   the ids of a fenced-out attempt is STALE; with the active lease's ids it
+   is ACCEPTED.
+2. Real CapabilityReport fixtures become NodeReports; eligibility follows
+   their claims (windows host: target VERIFIED, wire.tcp NOT_PROBED, tigr_net
+   DECLARED; zflip3 phone: target BLOCKED).
+
+    daomai run --path . --path tests --path E:\\github\\tigr_wire --path E:\\github\\tigr_modelcache --path E:\\github\\tigr_modelcache\\module tests/test_wire_integration.tg E:/github/TigrAI/contracts/v1/fixtures
+"""
+
+import fs
+import sys
+from testkit import Kit, repeat_char, verified_node, infer_task, MIB
+from tigr_wire.errors import WireError
+from tigr_wire.json import JVal, JResult, decode_object, bytes_text, str_bytes
+from tigr_wire.envelope import Session, EnvResult, ROLE_COORDINATOR, parse_envelope
+from tigr_scheduler import TaskSpec, NodeReport, LeaseIds, Scheduler, Offer, QuotaPolicy, AdmitContext, admit, DISPOSITION_ACCEPTED, DISPOSITION_STALE
+from tigr_scheduler.wire_adapter import ResultOutcome, lease_ids_from_envelope, result_outcome, node_from_capability
+
+GIB: int = 1024 * MIB
+
+
+def read_text(path: str) -> str:
+    raw = fs.read_bytes(path)
+    out: list[u8] = []
+    for b in raw:
+        out.append(u8(b))
+    return bytes_text(out)
+
+
+def coordinator_session() -> Session:
+    """The coordinator end of the fixture's session (session-2, worker-3, boot-7)."""
+    s: Session = Session(ROLE_COORDINATOR)
+    s.established = True
+    s.session_id = "session-2"
+    s.worker_id = "worker-3"
+    s.boot_id = "boot-7"
+    s.coordinator_epoch = 1
+    return s
+
+
+def with_lease(text: str, lease_id: str, attempt: int, fence: int) -> str:
+    """The fixture text with its lease fields replaced."""
+    a: str = text.replace("\"attempt\": 1, \"lease_id\": \"lease-12\", \"fence\": 14", "\"attempt\": " + str(attempt) + ", \"lease_id\": \"" + lease_id + "\", \"fence\": " + str(fence))
+    return a
+
+
+def parse(text: str, sess: Session) -> EnvResult:
+    data: list[u8] = str_bytes(text)
+    return parse_envelope(data, sess)
+
+
+def test_result_envelopes(k: Kit, fx: str) -> None:
+    text: str = read_text(fx + "/valid/envelope_task_result_success.json")
+    sess: Session = coordinator_session()
+    s: Scheduler = Scheduler(1, 8, 8)
+    w3: NodeReport = verified_node("worker-3", 8 * GIB, 4)
+    other: NodeReport = verified_node("worker-9", 8 * GIB, 4)
+    s.add_node(w3, "boot-7")
+    s.add_node(other, "boot-9")
+    t: TaskSpec = infer_task("task-code-1", "tenant-x", repeat_char("a", 64), 100, 3, 1000000)
+    s.submit(t, 0)
+    o1: list[Offer] = s.dispatch(0)
+    k.eq("wire: attempt 1 on worker-3", o1[0].node_id, "worker-3")
+
+    r0: EnvResult = parse(text, sess)
+    k.eq("wire: fixture envelope valid in tigr_wire", r0.err.text(), "ok")
+    ids0: LeaseIds = lease_ids_from_envelope(r0.env)
+    k.eq("wire: fixture lease-12/fence 14 was never granted -> STALE", s.on_result(ids0, True, "", "", 1), DISPOSITION_STALE)
+    k.eq("wire: state unchanged", s.state_of("task-code-1"), "LEASED")
+
+    # Attempt 1 is acked, then fails with TRANSPORT and is retried elsewhere.
+    t1: str = with_lease(text, o1[0].lease_id, 1, o1[0].fence)
+    r1: EnvResult = parse(t1, sess)
+    ids1: LeaseIds = lease_ids_from_envelope(r1.env)
+    k.err("wire: ack attempt 1", s.on_ack(ids1), "ok")
+    k.err("wire: nack attempt 1", s.on_nack(ids1, "TRANSPORT", "conn.reset", 10), "ok")
+    o2: list[Offer] = s.dispatch(100000)
+    k.eqi("wire: attempt 2 offered", o2[0].attempt, 2)
+    k.eq("wire: zombie attempt-1 TASK_RESULT -> STALE", s.on_result(ids1, True, "", "", 100001), DISPOSITION_STALE)
+    k.eq("wire: zombie did not complete the task", s.state_of("task-code-1"), "LEASED")
+
+    # A real envelope for attempt 2 (worker-9's session).
+    sess9: Session = coordinator_session()
+    sess9.worker_id = "worker-9"
+    sess9.boot_id = "boot-9"
+    t2a: str = with_lease(text, o2[0].lease_id, 2, o2[0].fence)
+    t2: str = t2a.replace("\"worker_id\": \"worker-3\", \"boot_id\": \"boot-7\"", "\"worker_id\": \"worker-9\", \"boot_id\": \"boot-9\"")
+    r2: EnvResult = parse(t2, sess9)
+    k.eq("wire: attempt-2 envelope valid", r2.err.text(), "ok")
+    ids2: LeaseIds = lease_ids_from_envelope(r2.env)
+    s.on_ack(ids2)
+    out: ResultOutcome = result_outcome(r2.env)
+    k.check("wire: body status SUCCEEDED", out.succeeded)
+    k.eq("wire: active-lease TASK_RESULT ACCEPTED", s.on_result(ids2, out.succeeded, out.code, out.detail, 100010), DISPOSITION_ACCEPTED)
+    k.eq("wire: SUCCEEDED", s.state_of("task-code-1"), "SUCCEEDED")
+
+    # A boot change is caught by tigr_wire itself before the scheduler sees it.
+    sess_new: Session = coordinator_session()
+    sess_new.boot_id = "boot-8"
+    r3: EnvResult = parse(text, sess_new)
+    k.eq("wire: tigr_wire rejects old-boot envelope", r3.err.text(), "LEASE_STALE/boot.changed")
+
+    # A cancelled-result fixture maps to a failure outcome.
+    ctext: str = read_text(fx + "/valid/envelope_task_result_cancelled.json")
+    rc: EnvResult = parse(ctext, sess)
+    if rc.err.ok():
+        oc: ResultOutcome = result_outcome(rc.env)
+        k.check("wire: cancelled fixture is a failure", not oc.succeeded)
+        k.eq("wire: cancelled fixture code", oc.code, "CANCELLED")
+    else:
+        k.check("wire: cancelled fixture parses (" + rc.err.text() + ")", False)
+
+
+def test_capability_fixtures(k: Kit, fx: str) -> None:
+    htext: str = read_text(fx + "/valid/capability_windows_x64_probe_host.json")
+    hb: list[u8] = str_bytes(htext)
+    hr: JResult = decode_object(hb)
+    k.eq("cap: host report decodes", hr.err.text(), "ok")
+    host: NodeReport = node_from_capability(hr.val, "host-win-dev-1")
+    k.eq("cap: running target", host.running_target, "windows-x64")
+    k.eq("cap: windows target VERIFIED", host.claim_status("target", "windows-x64"), "VERIFIED")
+    k.eq("cap: android target BUILD_ONLY", host.claim_status("target", "android-arm64"), "BUILD_ONLY")
+    k.eq("cap: thermal UNKNOWN", host.thermal.status, "UNKNOWN")
+    k.eqi("cap: memory UNKNOWN -> -1", host.memory.available_bytes, -1)
+    policy: QuotaPolicy = QuotaPolicy()
+    ctx: AdmitContext = AdmitContext(0, 0, 0, 0, 0)
+    t: TaskSpec = TaskSpec("cap-1", "req-1", "tenant-x", "EXPERT_INFER")
+    t.artifact.weights_digest = repeat_char("a", 64)
+    t.needs.required_features.append("lang.no_finalizer_classes")
+    k.err("cap: verified target+feature, but memory unmeasured", admit(t, host, ctx, policy), "NO_CAPACITY/mem.unmeasured")
+    t.needs.required_features.append("wire.tcp")
+    k.err("cap: wire.tcp NOT_PROBED on the real host report", admit(t, host, ctx, policy), "CAPABILITY_UNVERIFIED/feature.not_probed")
+    t2: TaskSpec = TaskSpec("cap-2", "req-1", "tenant-x", "EXPERT_INFER")
+    t2.artifact.weights_digest = repeat_char("a", 64)
+    t2.needs.required_modules.append("tigr_net")
+    k.err("cap: tigr_net DECLARED is not evidence", admit(t2, host, ctx, policy), "CAPABILITY_UNVERIFIED/module.declared")
+    t3: TaskSpec = TaskSpec("cap-3", "req-1", "tenant-x", "EXPERT_INFER")
+    t3.artifact.weights_digest = repeat_char("a", 64)
+    t3.needs.backend_candidates.append("cpu-scalar-ref")
+    k.err("cap: cpu backend available NOT_PROBED", admit(t3, host, ctx, policy), "CAPABILITY_UNVERIFIED/backend.not_probed")
+
+    ptext: str = read_text(fx + "/valid/capability_zflip3_enrolled_unprobed.json")
+    pb: list[u8] = str_bytes(ptext)
+    pr: JResult = decode_object(pb)
+    k.eq("cap: phone report decodes", pr.err.text(), "ok")
+    phone: NodeReport = node_from_capability(pr.val, "phone-zf3-01")
+    t4: TaskSpec = TaskSpec("cap-4", "req-1", "tenant-x", "EXPERT_INFER")
+    t4.artifact.weights_digest = repeat_char("a", 64)
+    k.err("cap: enrolled-unprobed phone is never eligible", admit(t4, phone, ctx, policy), "CAPABILITY_UNVERIFIED/target.blocked")
+
+
+def main() -> int:
+    fx: str = "E:/github/TigrAI/contracts/v1/fixtures"
+    if len(sys.argv) > 1:
+        fx = sys.argv[1]
+    k: Kit = Kit()
+    test_result_envelopes(k, fx)
+    test_capability_fixtures(k, fx)
+    return k.done("test_wire_integration")
+
+
+sys.exit(main())

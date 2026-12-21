@@ -1,0 +1,106 @@
+"""Coordinator-authoritative retry decisions (contracts/v1/common.md
+section 4.2) with capped exponential backoff and jitter, bounded by the
+task's `budget.max_attempts` (1..3) and the remaining deadline.
+
+| code | retry? |
+|---|---|
+| NO_CAPACITY, THERMAL, TRANSPORT, TIMEOUT (lease.ttl) | yes, backoff, another node preferred |
+| CAPABILITY_UNVERIFIED | only on another node |
+| MALFORMED, INVALID_INPUT, UNSUPPORTED, OVERFLOW, DIGEST_FAILED, PERMISSION, POLICY | no |
+| LEASE_STALE, CANCELLED, RESOURCE_CLOSED, RESOURCE_BUSY | no (for the attempt) |
+| MODEL_ERROR | at most once, on another node/backend |
+| INTERNAL | at most once, then quarantine the node for this task kind |
+| TIMEOUT (any other detail, e.g. the request deadline) | no |
+| unknown code | no (common.md 4.3) |
+
+Jitter is a deterministic 31-bit LCG (no u64 shifts, no floats, no
+transcendental math), so decisions are reproducible in tests and build on
+every target.
+"""
+
+LCG_MOD: int = 2147483648
+
+
+class RetryDecision:
+    """`retry` with `delay_ms`; `avoid_node` asks placement to skip the node
+    that failed; `quarantine_node` marks it for this task kind; `reason` is a
+    short dotted tag for logs."""
+    retry: bool
+    delay_ms: int
+    avoid_node: bool
+    quarantine_node: bool
+    reason: str
+
+    def __init__(self, retry: bool, delay_ms: int, avoid_node: bool, quarantine_node: bool, reason: str) -> None:
+        self.retry = retry
+        self.delay_ms = delay_ms
+        self.avoid_node = avoid_node
+        self.quarantine_node = quarantine_node
+        self.reason = reason
+
+
+class RetryPolicy:
+    """Backoff `base_ms * 2^(attempt-1)` capped at `max_ms`, plus up to
+    `jitter_pct` percent of it."""
+    base_ms: int
+    max_ms: int
+    jitter_pct: int
+    _state: int
+
+    def __init__(self, base_ms: int, max_ms: int, jitter_pct: int, seed: int) -> None:
+        self.base_ms = base_ms
+        self.max_ms = max_ms
+        self.jitter_pct = jitter_pct
+        self._state = seed % LCG_MOD
+        if self._state < 0:
+            self._state = self._state + LCG_MOD
+
+    def _next(self) -> int:
+        self._state = (self._state * 1103515245 + 12345) % LCG_MOD
+        return self._state
+
+    def backoff_ms(self, attempt: int) -> int:
+        """Capped exponential backoff with jitter for the retry after `attempt`."""
+        d: int = self.base_ms
+        k: int = 1
+        while k < attempt and d < self.max_ms:
+            d = d * 2
+            k += 1
+        if d > self.max_ms:
+            d = self.max_ms
+        span: int = (d * self.jitter_pct) // 100
+        if span > 0:
+            d = d + self._next() % (span + 1)
+        return d
+
+    def decide(self, code: str, detail: str, attempt: int, max_attempts: int, now_ms: int, deadline_ms: int, prior_same_code: int) -> RetryDecision:
+        """Whether attempt `attempt` (1-based) that failed with `code/detail`
+        gets attempt+1. `prior_same_code` counts earlier retries of this task
+        for the same code (MODEL_ERROR and INTERNAL retry at most once)."""
+        avoid: bool = False
+        quarantine: bool = False
+        if code == "NO_CAPACITY" or code == "THERMAL" or code == "TRANSPORT":
+            avoid = True
+        elif code == "TIMEOUT":
+            if detail != "lease.ttl":
+                return RetryDecision(False, 0, False, False, "no_retry.timeout_deadline")
+            avoid = True
+        elif code == "CAPABILITY_UNVERIFIED":
+            avoid = True
+        elif code == "MODEL_ERROR":
+            if prior_same_code >= 1:
+                return RetryDecision(False, 0, True, False, "no_retry.model_error_once")
+            avoid = True
+        elif code == "INTERNAL":
+            if prior_same_code >= 1:
+                return RetryDecision(False, 0, True, True, "no_retry.internal_once")
+            avoid = True
+            quarantine = True
+        else:
+            return RetryDecision(False, 0, False, False, "no_retry.code")
+        if attempt >= max_attempts:
+            return RetryDecision(False, 0, avoid, quarantine, "no_retry.max_attempts")
+        delay: int = self.backoff_ms(attempt)
+        if now_ms + delay >= deadline_ms:
+            return RetryDecision(False, 0, avoid, quarantine, "no_retry.deadline")
+        return RetryDecision(True, delay, avoid, quarantine, "retry")

@@ -1,0 +1,355 @@
+"""Leases, fences, epochs and the coordinator's reservation ledger
+(contracts/v1/task-lifecycle.md section 2 and the section 5 ownership table).
+
+- A lease is (`lease_id`, `fence`, `coordinator_epoch`, `attempt`, `ttl_ms`,
+  reservation) bound to one worker `boot_id`.
+- `fence` is strictly increasing per task across attempts and re-leases.
+- A `TASK_PROGRESS`, `TASK_RESULT` or `CANCEL_ACK` is accepted only if
+  (task_id, attempt, lease_id, fence, coordinator_epoch, boot_id) equals the
+  active lease. Otherwise a result gets `RESULT_ACK{STALE}` and any other kind
+  `ERROR{LEASE_STALE}`. A stale message never changes state.
+- A renewal must carry the same lease_id and fence; a mismatch is ignored.
+  `ttl_ms` is clamped to `max_lease_ttl_ms`.
+- The ledger counts a reservation from OFFER until it is reclaimed: at once
+  on NACK, ACK timeout, accepted terminal result or worker restart; after a
+  TTL expiry or coordinator restart only once the worker's next heartbeat no
+  longer lists the lease (`confirm_cleanup`). So it is never double-counted
+  and never released while the worker may still hold memory.
+
+Leases live in an append-only list and are found through small index maps
+(`dict[str, int]`), because a dict value cannot be passed or bound under
+`--strict`. No method raises.
+"""
+
+from tigr_wire.errors import WireError, no_error, wire_error
+from tigr_scheduler.model import DISPOSITION_ACCEPTED, DISPOSITION_DUPLICATE, DISPOSITION_STALE
+
+DEFAULT_MAX_LEASE_TTL_MS: int = 15000
+
+
+class Lease:
+    """One granted lease and the reservation the coordinator ledger holds for it."""
+    lease_id: str
+    task_id: str
+    worker_id: str
+    boot_id: str
+    tenant: str
+    attempt: int
+    fence: int
+    coordinator_epoch: int
+    ttl_ms: int
+    expires_at_ms: int
+    reserved_bytes: int
+    lanes: int
+    active: bool
+    reclaim_pending: bool
+
+    def __init__(self, lease_id: str, task_id: str, worker_id: str, boot_id: str, tenant: str) -> None:
+        self.lease_id = lease_id
+        self.task_id = task_id
+        self.worker_id = worker_id
+        self.boot_id = boot_id
+        self.tenant = tenant
+        self.attempt = 0
+        self.fence = 0
+        self.coordinator_epoch = 0
+        self.ttl_ms = 0
+        self.expires_at_ms = 0
+        self.reserved_bytes = 0
+        self.lanes = 0
+        self.active = False
+        self.reclaim_pending = False
+
+    def holds_reservation(self) -> bool:
+        """True while the coordinator ledger still counts this reservation."""
+        return self.active or self.reclaim_pending
+
+
+class LeaseIds:
+    """The identity fields of an incoming task-scoped message (the lease
+    fields of the wire Envelope, tigr_wire `EnvIds`)."""
+    task_id: str
+    lease_id: str
+    boot_id: str
+    worker_id: str
+    attempt: int
+    fence: int
+    coordinator_epoch: int
+
+    def __init__(self, task_id: str, lease_id: str, worker_id: str, boot_id: str, attempt: int, fence: int, coordinator_epoch: int) -> None:
+        self.task_id = task_id
+        self.lease_id = lease_id
+        self.worker_id = worker_id
+        self.boot_id = boot_id
+        self.attempt = attempt
+        self.fence = fence
+        self.coordinator_epoch = coordinator_epoch
+
+
+class LeaseTable:
+    """All leases granted by this coordinator epoch and the reservation ledger."""
+    coordinator_epoch: int
+    max_ttl_ms: int
+    leases: list[Lease]
+    _active: dict[str, int]
+    _last_fence: dict[str, int]
+    _accepted: dict[str, int]
+    _seq: int
+
+    def __init__(self, coordinator_epoch: int, max_ttl_ms: int) -> None:
+        self.coordinator_epoch = coordinator_epoch
+        self.max_ttl_ms = max_ttl_ms
+        self.leases = []
+        self._active = {}
+        self._last_fence = {}
+        self._accepted = {}
+        self._seq = 0
+
+    # ---------------------------------------------------------------- grant
+
+    def grant(self, task_id: str, tenant: str, worker_id: str, boot_id: str, attempt: int, ttl_ms: int, now_ms: int, reserved_bytes: int, lanes: int) -> int:
+        """Grant a new lease (READY -> LEASED). Returns its index in `leases`,
+        or -1 if the task already has an active lease (a task is never in two
+        non-terminal attempts at once) or the task's result was already accepted."""
+        if task_id in self._active or task_id in self._accepted:
+            return -1
+        fence: int = 1
+        if task_id in self._last_fence:
+            fence = self._last_fence[task_id] + 1
+        self._last_fence[task_id] = fence
+        self._seq = self._seq + 1
+        lid: str = "lease-" + str(self.coordinator_epoch) + "-" + str(self._seq)
+        ttl: int = ttl_ms
+        if ttl > self.max_ttl_ms:
+            ttl = self.max_ttl_ms
+        if ttl < 1:
+            ttl = 1
+        lease: Lease = Lease(lid, task_id, worker_id, boot_id, tenant)
+        lease.attempt = attempt
+        lease.fence = fence
+        lease.coordinator_epoch = self.coordinator_epoch
+        lease.ttl_ms = ttl
+        lease.expires_at_ms = now_ms + ttl
+        lease.reserved_bytes = reserved_bytes
+        lease.lanes = lanes
+        lease.active = True
+        self.leases.append(lease)
+        idx: int = len(self.leases) - 1
+        self._active[task_id] = idx
+        return idx
+
+    def active_index(self, task_id: str) -> int:
+        """Index of the task's active lease, or -1."""
+        if task_id in self._active:
+            return self._active[task_id]
+        return -1
+
+    def last_fence(self, task_id: str) -> int:
+        """The highest fence ever issued for `task_id` (0 if none)."""
+        if task_id in self._last_fence:
+            return self._last_fence[task_id]
+        return 0
+
+    # ---------------------------------------------------------------- matching
+
+    def match(self, ids: LeaseIds) -> WireError:
+        """Check an incoming task-scoped message against the active lease.
+        `no_error()` only when all six identity fields match."""
+        if not (ids.task_id in self._active):
+            if ids.task_id in self._accepted:
+                return wire_error("LEASE_STALE", "task.terminal")
+            return wire_error("LEASE_STALE", "lease.none")
+        i: int = self._active[ids.task_id]
+        if ids.fence != self.leases[i].fence:
+            return wire_error("LEASE_STALE", "fence.old")
+        if ids.lease_id != self.leases[i].lease_id or ids.attempt != self.leases[i].attempt:
+            return wire_error("LEASE_STALE", "lease.mismatch")
+        if ids.boot_id != self.leases[i].boot_id or ids.worker_id != self.leases[i].worker_id:
+            return wire_error("LEASE_STALE", "boot.changed")
+        # wire.md section 2 requires coordinator_epoch only on coordinator
+        # messages, so a worker message usually has none (-1). Its epoch is
+        # then the lease's own: lease ids are unique per epoch and
+        # bump_epoch() closes every lease of the old epoch.
+        if ids.coordinator_epoch >= 0 and ids.coordinator_epoch != self.leases[i].coordinator_epoch:
+            return wire_error("LEASE_STALE", "epoch.mismatch")
+        if self.leases[i].coordinator_epoch != self.coordinator_epoch:
+            return wire_error("LEASE_STALE", "epoch.mismatch")
+        return no_error()
+
+    def classify_result(self, ids: LeaseIds) -> str:
+        """`RESULT_ACK.disposition` for a `TASK_RESULT` with these ids:
+        ACCEPTED (matches the active lease), DUPLICATE (an exact replay of the
+        result that was already accepted; idempotent on request+task+attempt)
+        or STALE (anything else). Does not change state."""
+        if ids.task_id in self._accepted:
+            a: int = self._accepted[ids.task_id]
+            same: bool = self.leases[a].lease_id == ids.lease_id and self.leases[a].fence == ids.fence and self.leases[a].attempt == ids.attempt and self.leases[a].boot_id == ids.boot_id and (ids.coordinator_epoch < 0 or self.leases[a].coordinator_epoch == ids.coordinator_epoch)
+            if same:
+                return DISPOSITION_DUPLICATE
+            return DISPOSITION_STALE
+        e: WireError = self.match(ids)
+        if e.ok():
+            return DISPOSITION_ACCEPTED
+        return DISPOSITION_STALE
+
+    # ---------------------------------------------------------------- renew / close
+
+    def renew(self, task_id: str, lease_id: str, fence: int, ttl_ms: int, now_ms: int) -> WireError:
+        """`LEASE_RENEW` / `HEARTBEAT_ACK.renew`: same lease_id and fence only."""
+        if not (task_id in self._active):
+            return wire_error("LEASE_STALE", "lease.none")
+        i: int = self._active[task_id]
+        if self.leases[i].lease_id != lease_id or self.leases[i].fence != fence:
+            return wire_error("LEASE_STALE", "fence.old")
+        ttl: int = ttl_ms
+        if ttl > self.max_ttl_ms:
+            ttl = self.max_ttl_ms
+        if ttl < 1:
+            ttl = 1
+        self.leases[i].ttl_ms = ttl
+        self.leases[i].expires_at_ms = now_ms + ttl
+        return no_error()
+
+    def close_active(self, task_id: str, accepted_terminal: bool, reclaim_now: bool) -> int:
+        """End the task's active lease. `accepted_terminal` records it as the
+        lease whose terminal result was accepted (for DUPLICATE detection).
+        `reclaim_now` releases the reservation immediately; otherwise it stays
+        counted until `confirm_cleanup`. Returns the closed lease index or -1."""
+        if not (task_id in self._active):
+            return -1
+        i: int = self._active.pop(task_id)
+        self.leases[i].active = False
+        self.leases[i].reclaim_pending = not reclaim_now
+        if accepted_terminal:
+            self._accepted[task_id] = i
+        return i
+
+    def mark_accepted(self, task_id: str, lease_index: int) -> None:
+        """Record `lease_index` as the lease whose terminal result was
+        accepted (after a failure result that ended the task)."""
+        if lease_index >= 0 and lease_index < len(self.leases):
+            self._accepted[task_id] = lease_index
+
+    def expire_due(self, now_ms: int) -> list[str]:
+        """Close every active lease whose TTL elapsed without renewal. The old
+        attempt is fenced (its later messages are stale); its reservation stays
+        counted until the worker confirms cleanup. Returns the affected task ids."""
+        due: list[str] = []
+        i: int = 0
+        while i < len(self.leases):
+            if self.leases[i].active and self.leases[i].expires_at_ms <= now_ms:
+                due.append(self.leases[i].task_id)
+            i += 1
+        j: int = 0
+        while j < len(due):
+            self.close_active(due[j], False, False)
+            j += 1
+        return due
+
+    def worker_restarted(self, worker_id: str, new_boot_id: str) -> list[str]:
+        """A worker came back with a new `boot_id`: every lease bound to its
+        old boot is stale. A restarted worker holds nothing, so the
+        reservations are reclaimed now. Returns the task ids that had an
+        active lease."""
+        lost: list[str] = []
+        i: int = 0
+        while i < len(self.leases):
+            if self.leases[i].worker_id == worker_id and self.leases[i].boot_id != new_boot_id:
+                if self.leases[i].active:
+                    lost.append(self.leases[i].task_id)
+                self.leases[i].reclaim_pending = False
+            i += 1
+        j: int = 0
+        while j < len(lost):
+            self.close_active(lost[j], False, True)
+            j += 1
+        return lost
+
+    def bump_epoch(self) -> list[str]:
+        """Coordinator restart: `coordinator_epoch` increases, every lease of
+        the old epoch becomes stale and stays counted until the worker
+        confirms cleanup. Returns the task ids that had an active lease."""
+        self.coordinator_epoch = self.coordinator_epoch + 1
+        lost: list[str] = []
+        i: int = 0
+        while i < len(self.leases):
+            if self.leases[i].active:
+                lost.append(self.leases[i].task_id)
+            i += 1
+        j: int = 0
+        while j < len(lost):
+            self.close_active(lost[j], False, False)
+            j += 1
+        return lost
+
+    def confirm_cleanup(self, worker_id: str, listed_lease_ids: list[str]) -> int:
+        """A worker heartbeat listed `listed_lease_ids` as still active. Every
+        reclaim-pending lease of that worker that is no longer listed is
+        reclaimed. Returns how many reservations were released."""
+        released: int = 0
+        i: int = 0
+        while i < len(self.leases):
+            if self.leases[i].reclaim_pending and self.leases[i].worker_id == worker_id:
+                listed: bool = False
+                k: int = 0
+                while k < len(listed_lease_ids):
+                    if listed_lease_ids[k] == self.leases[i].lease_id:
+                        listed = True
+                    k += 1
+                if not listed:
+                    self.leases[i].reclaim_pending = False
+                    released = released + 1
+            i += 1
+        return released
+
+    # ---------------------------------------------------------------- ledger
+
+    def reserved_bytes_on(self, worker_id: str) -> int:
+        """Memory the ledger holds on `worker_id` (active plus reclaim-pending)."""
+        total: int = 0
+        i: int = 0
+        while i < len(self.leases):
+            if self.leases[i].worker_id == worker_id and self.leases[i].holds_reservation():
+                total = total + self.leases[i].reserved_bytes
+            i += 1
+        return total
+
+    def lanes_on(self, worker_id: str) -> int:
+        """Lanes the ledger holds on `worker_id`."""
+        total: int = 0
+        i: int = 0
+        while i < len(self.leases):
+            if self.leases[i].worker_id == worker_id and self.leases[i].holds_reservation():
+                total = total + self.leases[i].lanes
+            i += 1
+        return total
+
+    def active_on(self, worker_id: str) -> int:
+        """Number of active leases on `worker_id`."""
+        n: int = 0
+        i: int = 0
+        while i < len(self.leases):
+            if self.leases[i].worker_id == worker_id and self.leases[i].active:
+                n = n + 1
+            i += 1
+        return n
+
+    def tenant_bytes(self, tenant: str) -> int:
+        """Memory the ledger holds for `tenant` across all workers."""
+        total: int = 0
+        i: int = 0
+        while i < len(self.leases):
+            if self.leases[i].tenant == tenant and self.leases[i].holds_reservation():
+                total = total + self.leases[i].reserved_bytes
+            i += 1
+        return total
+
+    def tenant_active(self, tenant: str) -> int:
+        """Number of active leases held by `tenant`."""
+        n: int = 0
+        i: int = 0
+        while i < len(self.leases):
+            if self.leases[i].tenant == tenant and self.leases[i].active:
+                n = n + 1
+            i += 1
+        return n

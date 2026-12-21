@@ -1,0 +1,137 @@
+"""Bridges from the real tigr_wire types to the scheduler's views:
+
+- `lease_ids_from_envelope`: the lease identity of a validated wire
+  `Envelope` (`EnvIds`), for `LeaseTable.match`/`Scheduler.on_*`. tigr_wire
+  checks presence and types of these fields; matching them against the
+  active lease is the scheduler's job (C01 report section 7).
+- `result_outcome`: `status` and `error.code/detail` of a TASK_RESULT body.
+- `node_from_capability`: a `NodeReport` from a decoded
+  `tann.capability.report/1` object (capability.md section 1).
+
+This file imports tigr_wire's JSON tree, which is not `--strict` clean
+(C01 report section 6.5), so it is kept out of the package `__init__`.
+Import it explicitly: `from tigr_scheduler.wire_adapter import ...`.
+"""
+
+from tigr_wire.json import JVal, JV_NONE, JV_STR, JV_INT, JV_BOOL, JV_OBJ, JV_ARR, jv_get
+from tigr_wire.envelope import Envelope
+from tigr_scheduler.lease import LeaseIds
+from tigr_scheduler.node import NodeReport, CLAIM_TARGET, CLAIM_FEATURE, CLAIM_MODULE, CLAIM_BACKEND, UNKNOWN_VALUE
+
+
+class ResultOutcome:
+    """`status == "SUCCEEDED"` and, for a failure, the error code and detail."""
+    succeeded: bool
+    code: str
+    detail: str
+
+    def __init__(self, succeeded: bool, code: str, detail: str) -> None:
+        self.succeeded = succeeded
+        self.code = code
+        self.detail = detail
+
+
+def lease_ids_from_envelope(env: Envelope) -> LeaseIds:
+    """The six lease-matching fields (plus worker_id) of an envelope."""
+    return LeaseIds(env.ids.task_id, env.ids.lease_id, env.ids.worker_id, env.ids.boot_id, env.ids.attempt, env.ids.fence, env.ids.coordinator_epoch)
+
+
+def _str_of(obj: JVal, key: str) -> str:
+    v: JVal = jv_get(obj, key)
+    if v.kind == JV_STR:
+        return v.s
+    return ""
+
+
+def result_outcome(env: Envelope) -> ResultOutcome:
+    """Read `status` and `error` from a validated TASK_RESULT body."""
+    st: str = _str_of(env.body, "status")
+    if st == "SUCCEEDED":
+        return ResultOutcome(True, "", "")
+    err: JVal = jv_get(env.body, "error")
+    if err.kind == JV_OBJ:
+        return ResultOutcome(False, _str_of(err, "code"), _str_of(err, "detail"))
+    return ResultOutcome(False, "INTERNAL", "assert")
+
+
+def _measured(m: JVal) -> int:
+    """A Measurement's value, or -1 unless status is MEASURED."""
+    if m.kind != JV_OBJ:
+        return UNKNOWN_VALUE
+    if _str_of(m, "status") != "MEASURED":
+        return UNKNOWN_VALUE
+    v: JVal = jv_get(m, "value")
+    if v.kind == JV_INT:
+        return v.i
+    return UNKNOWN_VALUE
+
+
+def _add_claims(node: NodeReport, arr: JVal, kind: str, name_key: str, claim_key: str) -> None:
+    if arr.kind != JV_ARR:
+        return
+    i: int = 0
+    while i < len(arr.items):
+        name: str = _str_of(arr.items[i], name_key)
+        cl: JVal = jv_get(arr.items[i], claim_key)
+        if name != "" and cl.kind == JV_OBJ:
+            node.add_claim(kind, name, _str_of(cl, "status"), _str_of(cl, "compiler_commit"))
+        i += 1
+
+
+def node_from_capability(report: JVal, node_id: str) -> NodeReport:
+    """Build the scheduler's NodeReport from a decoded CapabilityReport.
+    Claims keep their status and compiler_commit (the section 5 downgrade is
+    applied when they are read). Backends use `available` as their claim.
+    Measurements other than MEASURED become -1 (UNKNOWN)."""
+    nodeobj: JVal = jv_get(report, "node")
+    tool: JVal = jv_get(report, "toolchain")
+    node: NodeReport = NodeReport(node_id, _str_of(nodeobj, "running_target"), _str_of(tool, "compiler_commit"))
+    targets: JVal = jv_get(report, "targets")
+    _add_claims(node, targets, CLAIM_TARGET, "target", "claim")
+    features: JVal = jv_get(report, "features")
+    _add_claims(node, features, CLAIM_FEATURE, "name", "claim")
+    modules: JVal = jv_get(report, "modules")
+    _add_claims(node, modules, CLAIM_MODULE, "name", "on_this_node")
+    backends: JVal = jv_get(report, "backends")
+    _add_claims(node, backends, CLAIM_BACKEND, "backend_id", "available")
+    mem: JVal = jv_get(report, "memory")
+    stor: JVal = jv_get(report, "storage")
+    m_total: JVal = jv_get(mem, "total")
+    m_avail: JVal = jv_get(mem, "observed_available")
+    m_free: JVal = jv_get(stor, "free")
+    node.memory.total_bytes = _measured(m_total)
+    node.memory.available_bytes = _measured(m_avail)
+    node.memory.storage_free_bytes = _measured(m_free)
+    th: JVal = jv_get(report, "thermal")
+    thr: JVal = jv_get(th, "throttling")
+    throttling: bool = thr.kind == JV_BOOL and thr.b
+    node.apply_telemetry(_str_of(th, "status"), throttling, node.memory.available_bytes)
+    load: JVal = jv_get(report, "load")
+    qd: JVal = jv_get(load, "queue_depth")
+    if qd.kind == JV_INT:
+        node.load.queue_depth = qd.i
+    av: str = _str_of(load, "availability")
+    if av != "":
+        node.load.availability = av
+    cache: JVal = jv_get(report, "cache")
+    if cache.kind == JV_ARR:
+        c: int = 0
+        while c < len(cache.items):
+            ak: JVal = jv_get(cache.items[c], "artifact_key")
+            digest: str = _str_of(ak, "weights_digest")
+            if digest != "":
+                refs: JVal = jv_get(cache.items[c], "active_refs")
+                nrefs: int = 0
+                if refs.kind == JV_INT:
+                    nrefs = refs.i
+                age: JVal = jv_get(cache.items[c], "last_use_age_ms")
+                nage: int = 0
+                if age.kind == JV_INT:
+                    nage = age.i
+                res: JVal = jv_get(cache.items[c], "resident")
+                node.set_cache(digest, _str_of(cache.items[c], "state"), nrefs, 0, _measured(res), nage)
+                integ: str = _str_of(cache.items[c], "integrity")
+                if integ != "":
+                    node.set_cache_integrity(digest, integ)
+            c += 1
+    return node

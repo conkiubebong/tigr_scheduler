@@ -1,0 +1,510 @@
+"""Single-process coordinator scheduler: the task state machine of
+contracts/v1/task-lifecycle.md section 3.1 over the admission queue,
+the lease table, placement, quota admission and retry policy.
+
+| From | Event | To |
+|---|---|---|
+| (new) | `submit` accepted by the bounded queue | READY |
+| (new) | queue full | not admitted: `NO_CAPACITY/queue.full` returned |
+| READY | `dispatch` placed it (lease + reservation) | LEASED |
+| READY | no node admits it for capacity/thermal | stays READY in the queue (backpressure) |
+| READY | no node is eligible (capability) | FAILED |
+| LEASED | matching `on_ack` | RUNNING |
+| LEASED | `on_nack` or ACK timeout (`tick`) | READY (retry allowed) or FAILED; reservation released now |
+| RUNNING | matching success `on_result` | SUCCEEDED |
+| RUNNING | matching failure `on_result` | READY (retry allowed) or FAILED |
+| RUNNING | lease TTL elapsed or worker boot changed | READY (attempts and deadline remain) or EXPIRED |
+| LEASED/RUNNING | `cancel` | cancel_pending, then CANCELLED on result or cancel deadline |
+| READY | `cancel` | CANCELLED |
+| any non-terminal | request deadline | EXPIRED |
+
+`PENDING` (waiting for dependencies) is the planner's DAG state; a task is
+submitted here once it is READY. Terminal states never change. A stale
+message (wrong task/attempt/lease/fence/epoch/boot) never changes state.
+
+Clocks are injected (`now_ms`), so every scenario is reproducible in tests.
+"""
+
+from tigr_wire.errors import WireError, no_error, wire_error
+from tigr_scheduler.model import TaskSpec, CostComponent, TASK_TYPES, TASK_READY, TASK_LEASED, TASK_RUNNING, TASK_SUCCEEDED, TASK_FAILED, TASK_CANCELLED, TASK_EXPIRED, MAX_ATTEMPTS_LIMIT, DISPOSITION_ACCEPTED, DISPOSITION_STALE, is_terminal, in_list
+from tigr_scheduler.node import NodeReport
+from tigr_scheduler.lease import LeaseTable, LeaseIds, DEFAULT_MAX_LEASE_TTL_MS
+from tigr_scheduler.admission import AdmissionQueue
+from tigr_scheduler.quota import QuotaPolicy
+from tigr_scheduler.placement import CostModel, Placement, choose
+from tigr_scheduler.retry import RetryPolicy, RetryDecision
+
+
+class TaskRecord:
+    """Coordinator-side state of one task (scalars only)."""
+    task_id: str
+    state: str
+    attempt: int
+    node_id: str
+    cancel_pending: bool
+    cancel_deadline_at: int
+    offered_at_ms: int
+    acked: bool
+    last_code: str
+    last_detail: str
+    avoid_node: str
+    avoid_strict: bool
+    model_error_retries: int
+    internal_retries: int
+    cost_summary: str
+
+    def __init__(self, task_id: str) -> None:
+        self.task_id = task_id
+        self.state = TASK_READY
+        self.attempt = 0
+        self.node_id = ""
+        self.cancel_pending = False
+        self.cancel_deadline_at = 0
+        self.offered_at_ms = 0
+        self.acked = False
+        self.last_code = ""
+        self.last_detail = ""
+        self.avoid_node = ""
+        self.avoid_strict = False
+        self.model_error_retries = 0
+        self.internal_retries = 0
+        self.cost_summary = ""
+
+
+class Offer:
+    """One `TASK_OFFER` the coordinator should send (scalars only)."""
+    task_id: str
+    node_id: str
+    lease_id: str
+    fence: int
+    attempt: int
+    coordinator_epoch: int
+    cache_state: str
+    total_ms: int
+
+    def __init__(self, task_id: str, node_id: str, lease_id: str, fence: int, attempt: int, coordinator_epoch: int, cache_state: str, total_ms: int) -> None:
+        self.task_id = task_id
+        self.node_id = node_id
+        self.lease_id = lease_id
+        self.fence = fence
+        self.attempt = attempt
+        self.coordinator_epoch = coordinator_epoch
+        self.cache_state = cache_state
+        self.total_ms = total_ms
+
+
+class SchedConfig:
+    """Policies and timeouts."""
+    policy: QuotaPolicy
+    cost: CostModel
+    retry: RetryPolicy
+    ack_timeout_ms: int
+    lease_ttl_ms: int
+
+    def __init__(self) -> None:
+        self.policy = QuotaPolicy()
+        self.cost = CostModel()
+        self.retry = RetryPolicy(100, 2000, 20, 7)
+        self.ack_timeout_ms = 2000
+        self.lease_ttl_ms = 10000
+
+
+class NodeBook:
+    """Enrolled nodes, their current boot ids, recent failures and quarantines."""
+    nodes: list[NodeReport]
+    boots: list[str]
+    failures: list[int]
+    quarantine: list[str]
+
+    def __init__(self) -> None:
+        self.nodes = []
+        self.boots = []
+        self.failures = []
+        self.quarantine = []
+
+    def index_of(self, node_id: str) -> int:
+        """Index of `node_id`, or -1."""
+        i: int = 0
+        while i < len(self.nodes):
+            if self.nodes[i].node_id == node_id:
+                return i
+            i += 1
+        return -1
+
+
+class TaskBook:
+    """Task specs and records, found by task id."""
+    specs: list[TaskSpec]
+    records: list[TaskRecord]
+    index: dict[str, int]
+
+    def __init__(self) -> None:
+        self.specs = []
+        self.records = []
+        self.index = {}
+
+
+class Scheduler:
+    """Coordinator scheduler (single process)."""
+    tasks: TaskBook
+    book: NodeBook
+    leases: LeaseTable
+    queue: AdmissionQueue
+    config: SchedConfig
+
+    def __init__(self, coordinator_epoch: int, queue_capacity: int, per_tenant_cap: int) -> None:
+        self.tasks = TaskBook()
+        self.book = NodeBook()
+        self.leases = LeaseTable(coordinator_epoch, DEFAULT_MAX_LEASE_TTL_MS)
+        self.queue = AdmissionQueue(queue_capacity, per_tenant_cap)
+        self.config = SchedConfig()
+
+    # ---------------------------------------------------------------- nodes
+
+    def add_node(self, report: NodeReport, boot_id: str) -> int:
+        """Enroll a node (or replace its report). A changed `boot_id` fences
+        every lease of the old boot (see `set_boot`)."""
+        i: int = self.book.index_of(report.node_id)
+        if i < 0:
+            r: NodeReport = report.clone()
+            self.book.nodes.append(r)
+            self.book.boots.append(boot_id)
+            self.book.failures.append(0)
+            return len(self.book.nodes) - 1
+        self.book.nodes[i] = report.clone()
+        return i
+
+    def set_boot(self, node_id: str, boot_id: str, now_ms: int) -> int:
+        """Record the node's current `boot_id`. If it changed, the worker
+        restarted: its attempts are lost and their tasks go READY (budget
+        allows) or EXPIRED. Returns how many tasks were affected."""
+        i: int = self.book.index_of(node_id)
+        if i < 0 or self.book.boots[i] == boot_id:
+            return 0
+        self.book.boots[i] = boot_id
+        lost: list[str] = self.leases.worker_restarted(node_id, boot_id)
+        k: int = 0
+        while k < len(lost):
+            self._lost_attempt(lost[k], "boot.changed", now_ms)
+            k += 1
+        return len(lost)
+
+    # ---------------------------------------------------------------- tasks
+
+    def task_index(self, task_id: str) -> int:
+        """Index into `tasks.records`/`tasks.specs`, or -1."""
+        if task_id in self.tasks.index:
+            return self.tasks.index[task_id]
+        return -1
+
+    def state_of(self, task_id: str) -> str:
+        """Current state of `task_id`, or "" if unknown."""
+        i: int = self.task_index(task_id)
+        if i < 0:
+            return ""
+        return self.tasks.records[i].state
+
+    def attempt_of(self, task_id: str) -> int:
+        """Attempts started for `task_id` (0 before the first offer, -1 if unknown)."""
+        i: int = self.task_index(task_id)
+        if i < 0:
+            return -1
+        return self.tasks.records[i].attempt
+
+    def last_error(self, task_id: str) -> str:
+        """The task's last recorded error as "CODE/detail", "" if none."""
+        i: int = self.task_index(task_id)
+        if i < 0 or self.tasks.records[i].last_code == "":
+            return ""
+        return self.tasks.records[i].last_code + "/" + self.tasks.records[i].last_detail
+
+    def submit(self, spec: TaskSpec, now_ms: int) -> WireError:
+        """Validate and admit a READY task into the bounded queue. A full queue
+        returns `NO_CAPACITY/queue.full`; nothing is recorded then."""
+        if not in_list(spec.task_type, TASK_TYPES):
+            return wire_error("MALFORMED", "enum.type")
+        if spec.budget.max_attempts < 1 or spec.budget.max_attempts > MAX_ATTEMPTS_LIMIT:
+            return wire_error("MALFORMED", "int.range")
+        if spec.task_id == "" or spec.artifact.weights_digest == "":
+            return wire_error("MALFORMED", "field.missing")
+        if spec.task_id in self.tasks.index:
+            return wire_error("INVALID_INPUT", "task.duplicate")
+        if spec.budget.deadline_ms <= now_ms:
+            return wire_error("TIMEOUT", "deadline")
+        e: WireError = self.queue.offer(spec.task_id, spec.tenant, now_ms, now_ms)
+        if not e.ok():
+            return e
+        s: TaskSpec = spec.clone()
+        self.tasks.specs.append(s)
+        rec: TaskRecord = TaskRecord(spec.task_id)
+        self.tasks.records.append(rec)
+        self.tasks.index[spec.task_id] = len(self.tasks.records) - 1
+        return no_error()
+
+    def _avoid_list(self, i: int, strict_only: bool) -> list[str]:
+        out: list[str] = []
+        if self.tasks.records[i].avoid_node != "" and (self.tasks.records[i].avoid_strict or not strict_only):
+            out.append(self.tasks.records[i].avoid_node)
+        q: int = 0
+        while q < len(self.book.quarantine):
+            n: int = 0
+            while n < len(self.book.nodes):
+                key: str = self.book.nodes[n].node_id + "/" + self.tasks.specs[i].task_type
+                if self.book.quarantine[q] == key:
+                    out.append(self.book.nodes[n].node_id)
+                n += 1
+            q += 1
+        return out
+
+    def _place(self, i: int) -> Placement:
+        avoid: list[str] = self._avoid_list(i, False)
+        p: Placement = choose(self.tasks.specs[i], self.book.nodes, self.book.failures, avoid, self.leases, self.config.policy, self.config.cost)
+        if p.node_index < 0 and not self.tasks.records[i].avoid_strict and self.tasks.records[i].avoid_node != "":
+            strict: list[str] = self._avoid_list(i, True)
+            p = choose(self.tasks.specs[i], self.book.nodes, self.book.failures, strict, self.leases, self.config.policy, self.config.cost)
+        return p
+
+    def dispatch(self, now_ms: int) -> list[Offer]:
+        """Place every ready queued task that some node admits, granting a
+        lease and reserving resources for each (READY -> LEASED). Tasks no
+        node can take for capacity or thermal reasons stay queued."""
+        offers: list[Offer] = []
+        skipped: list[str] = []
+        guard: int = 0
+        while guard < 100000:
+            guard += 1
+            tid: str = self.queue.peek_ready(now_ms, skipped)
+            if tid == "":
+                break
+            i: int = self.task_index(tid)
+            if self.tasks.specs[i].budget.deadline_ms <= now_ms:
+                self.queue.remove(tid)
+                self._finish(i, TASK_EXPIRED, "TIMEOUT", "deadline")
+                continue
+            p: Placement = self._place(i)
+            if p.node_index < 0:
+                self.tasks.records[i].last_code = p.err.code
+                self.tasks.records[i].last_detail = p.err.detail
+                if p.err.category == "CAPACITY":
+                    skipped.append(tid)
+                else:
+                    self.queue.remove(tid)
+                    self._finish(i, TASK_FAILED, p.err.code, p.err.detail)
+                continue
+            attempt: int = self.tasks.records[i].attempt + 1
+            li: int = self.leases.grant(tid, self.tasks.specs[i].tenant, p.node_id, self.book.boots[p.node_index], attempt, self.config.lease_ttl_ms, now_ms, self.tasks.specs[i].reservation.memory_bytes(), self.tasks.specs[i].reservation.lanes)
+            if li < 0:
+                skipped.append(tid)
+                continue
+            self.queue.remove(tid)
+            self.tasks.records[i].attempt = attempt
+            self.tasks.records[i].state = TASK_LEASED
+            self.tasks.records[i].node_id = p.node_id
+            self.tasks.records[i].offered_at_ms = now_ms
+            self.tasks.records[i].acked = False
+            self.tasks.records[i].cost_summary = _summary(p.components)
+            o: Offer = Offer(tid, p.node_id, self.leases.leases[li].lease_id, self.leases.leases[li].fence, attempt, self.leases.coordinator_epoch, p.cache_state, p.total_ms)
+            offers.append(o)
+        return offers
+
+    # ---------------------------------------------------------------- worker messages
+
+    def on_ack(self, ids: LeaseIds) -> WireError:
+        """`TASK_ACK`: LEASED -> RUNNING when it matches the active lease."""
+        e: WireError = self.leases.match(ids)
+        if not e.ok():
+            return e
+        i: int = self.task_index(ids.task_id)
+        if self.tasks.records[i].state == TASK_LEASED:
+            self.tasks.records[i].state = TASK_RUNNING
+            self.tasks.records[i].acked = True
+        return no_error()
+
+    def on_progress(self, ids: LeaseIds) -> WireError:
+        """`TASK_PROGRESS`: accepted only for the active lease; no state change."""
+        return self.leases.match(ids)
+
+    def on_nack(self, ids: LeaseIds, code: str, detail: str, now_ms: int) -> WireError:
+        """`TASK_NACK`: the reservation is released now, then retry or FAILED."""
+        e: WireError = self.leases.match(ids)
+        if not e.ok():
+            return e
+        i: int = self.task_index(ids.task_id)
+        self.leases.close_active(ids.task_id, False, True)
+        self._failed_attempt(i, code, detail, now_ms)
+        return no_error()
+
+    def on_cancel_ack(self, ids: LeaseIds) -> WireError:
+        """`CANCEL_ACK`: accepted only for the active lease."""
+        return self.leases.match(ids)
+
+    def on_result(self, ids: LeaseIds, succeeded: bool, code: str, detail: str, now_ms: int) -> str:
+        """`TASK_RESULT`. Returns the `RESULT_ACK.disposition`. Only an
+        ACCEPTED result changes state; a fenced-out (stale) or replayed
+        (duplicate) result changes nothing."""
+        disp: str = self.leases.classify_result(ids)
+        if disp != DISPOSITION_ACCEPTED:
+            return disp
+        i: int = self.task_index(ids.task_id)
+        if self.tasks.records[i].cancel_pending:
+            self.leases.close_active(ids.task_id, True, True)
+            self._finish(i, TASK_CANCELLED, "CANCELLED", "request.cancel")
+            return disp
+        if succeeded:
+            self.leases.close_active(ids.task_id, True, True)
+            self._finish(i, TASK_SUCCEEDED, "", "")
+            n: int = self.book.index_of(self.tasks.records[i].node_id)
+            if n >= 0:
+                self.book.failures[n] = 0
+            return disp
+        li: int = self.leases.close_active(ids.task_id, False, True)
+        self._failed_attempt(i, code, detail, now_ms)
+        if is_terminal(self.tasks.records[i].state):
+            self.leases.mark_accepted(ids.task_id, li)
+        return disp
+
+    def cancel(self, task_id: str, now_ms: int, cancel_deadline_ms: int) -> WireError:
+        """Request cancellation. READY -> CANCELLED now; LEASED/RUNNING get
+        `cancel_pending` until a terminal result or the cancel deadline."""
+        i: int = self.task_index(task_id)
+        if i < 0:
+            return wire_error("INVALID_INPUT", "task.unknown")
+        st: str = self.tasks.records[i].state
+        if is_terminal(st):
+            return wire_error("LEASE_STALE", "task.terminal")
+        if st == TASK_READY:
+            self.queue.remove(task_id)
+            self._finish(i, TASK_CANCELLED, "CANCELLED", "request.cancel")
+            return no_error()
+        self.tasks.records[i].cancel_pending = True
+        self.tasks.records[i].cancel_deadline_at = now_ms + cancel_deadline_ms
+        return no_error()
+
+    # ---------------------------------------------------------------- time
+
+    def tick(self, now_ms: int) -> int:
+        """Apply timeouts at `now_ms`: request deadlines, cancel deadlines,
+        ACK timeouts and lease TTL expiry. Returns how many tasks changed."""
+        changed: int = 0
+        i: int = 0
+        while i < len(self.tasks.records):
+            st: str = self.tasks.records[i].state
+            tid: str = self.tasks.records[i].task_id
+            if not is_terminal(st):
+                if self.tasks.specs[i].budget.deadline_ms <= now_ms:
+                    self.queue.remove(tid)
+                    self.leases.close_active(tid, False, False)
+                    self._finish(i, TASK_EXPIRED, "TIMEOUT", "deadline")
+                    changed += 1
+                elif self.tasks.records[i].cancel_pending and self.tasks.records[i].cancel_deadline_at <= now_ms:
+                    self.leases.close_active(tid, False, False)
+                    self._finish(i, TASK_CANCELLED, "CANCELLED", "request.cancel")
+                    changed += 1
+                elif st == TASK_LEASED and now_ms - self.tasks.records[i].offered_at_ms >= self.config.ack_timeout_ms:
+                    self.leases.close_active(tid, False, True)
+                    self._failed_attempt(i, "TIMEOUT", "lease.ttl", now_ms)
+                    changed += 1
+            i += 1
+        expired: list[str] = self.leases.expire_due(now_ms)
+        k: int = 0
+        while k < len(expired):
+            self._lost_attempt(expired[k], "lease.ttl", now_ms)
+            changed += 1
+            k += 1
+        return changed
+
+    def coordinator_restart(self, now_ms: int) -> int:
+        """Bump `coordinator_epoch`: every old lease is stale. Their tasks go
+        READY (budget allows) or EXPIRED. Returns how many were affected."""
+        lost: list[str] = self.leases.bump_epoch()
+        k: int = 0
+        while k < len(lost):
+            self._lost_attempt(lost[k], "epoch.changed", now_ms)
+            k += 1
+        return len(lost)
+
+    # ---------------------------------------------------------------- internals
+
+    def _finish(self, i: int, state: str, code: str, detail: str) -> None:
+        if is_terminal(self.tasks.records[i].state):
+            return
+        self.tasks.records[i].state = state
+        if code != "":
+            self.tasks.records[i].last_code = code
+            self.tasks.records[i].last_detail = detail
+
+    def _bump_failure(self, node_id: str) -> None:
+        n: int = self.book.index_of(node_id)
+        if n >= 0:
+            self.book.failures[n] = self.book.failures[n] + 1
+
+    def _requeue(self, i: int, delay_ms: int, now_ms: int) -> None:
+        tid: str = self.tasks.records[i].task_id
+        e: WireError = self.queue.offer(tid, self.tasks.specs[i].tenant, now_ms, now_ms + delay_ms)
+        if not e.ok():
+            self._finish(i, TASK_FAILED, e.code, e.detail)
+            return
+        self.tasks.records[i].state = TASK_READY
+
+    def _failed_attempt(self, i: int, code: str, detail: str, now_ms: int) -> None:
+        """A NACK, failure result or ACK timeout ended the attempt."""
+        if self.tasks.records[i].cancel_pending:
+            self._finish(i, TASK_CANCELLED, "CANCELLED", "request.cancel")
+            return
+        node: str = self.tasks.records[i].node_id
+        self._bump_failure(node)
+        self.tasks.records[i].last_code = code
+        self.tasks.records[i].last_detail = detail
+        prior: int = 0
+        if code == "MODEL_ERROR":
+            prior = self.tasks.records[i].model_error_retries
+        elif code == "INTERNAL":
+            prior = self.tasks.records[i].internal_retries
+        d: RetryDecision = self.config.retry.decide(code, detail, self.tasks.records[i].attempt, self.tasks.specs[i].budget.max_attempts, now_ms, self.tasks.specs[i].budget.deadline_ms, prior)
+        if d.quarantine_node:
+            self.book.quarantine.append(node + "/" + self.tasks.specs[i].task_type)
+        if d.avoid_node:
+            self.tasks.records[i].avoid_node = node
+            self.tasks.records[i].avoid_strict = code == "CAPABILITY_UNVERIFIED" or code == "MODEL_ERROR" or code == "INTERNAL"
+        if not d.retry:
+            self._finish(i, TASK_FAILED, code, detail)
+            return
+        if code == "MODEL_ERROR":
+            self.tasks.records[i].model_error_retries = self.tasks.records[i].model_error_retries + 1
+        elif code == "INTERNAL":
+            self.tasks.records[i].internal_retries = self.tasks.records[i].internal_retries + 1
+        self._requeue(i, d.delay_ms, now_ms)
+
+    def _lost_attempt(self, task_id: str, detail: str, now_ms: int) -> None:
+        """The lease was fenced by TTL expiry, a worker restart or a
+        coordinator restart: READY if attempts and deadline remain, else EXPIRED."""
+        i: int = self.task_index(task_id)
+        if i < 0 or is_terminal(self.tasks.records[i].state):
+            return
+        if self.tasks.records[i].cancel_pending:
+            self._finish(i, TASK_CANCELLED, "CANCELLED", "request.cancel")
+            return
+        self._bump_failure(self.tasks.records[i].node_id)
+        self.tasks.records[i].last_code = "TIMEOUT"
+        self.tasks.records[i].last_detail = detail
+        if self.tasks.records[i].attempt >= self.tasks.specs[i].budget.max_attempts:
+            self._finish(i, TASK_EXPIRED, "TIMEOUT", detail)
+            return
+        d: RetryDecision = self.config.retry.decide("TIMEOUT", "lease.ttl", self.tasks.records[i].attempt, self.tasks.specs[i].budget.max_attempts, now_ms, self.tasks.specs[i].budget.deadline_ms, 0)
+        if not d.retry:
+            self._finish(i, TASK_EXPIRED, "TIMEOUT", detail)
+            return
+        self.tasks.records[i].avoid_node = self.tasks.records[i].node_id
+        self.tasks.records[i].avoid_strict = False
+        self._requeue(i, d.delay_ms, now_ms)
+
+
+def _summary(cs: list[CostComponent]) -> str:
+    out: str = ""
+    i: int = 0
+    while i < len(cs):
+        if i > 0:
+            out = out + ","
+        out = out + cs[i].name + "=" + str(cs[i].value_ms)
+        i += 1
+    return out

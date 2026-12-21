@@ -1,0 +1,22 @@
+"""tigr_scheduler: single-process coordinator scheduling logic for the TANN
+v1 contract (contracts/v1/task-lifecycle.md, capability.md, common.md 4.2):
+leases with fences and epochs, a reservation ledger, a bounded admission
+queue, the admit/score/prefetch/evict_candidates hooks, cache-aware
+placement, bounded retry with backoff, and thermal/memory/tenant quotas.
+
+The core imports only `tigr_wire.errors` (for the contract `Error`
+shape) and is `--strict` clean. Two optional bridges are imported
+explicitly:
+    tigr_scheduler.cachebridge   tigr_modelcache ModelCache -> NodeReport.cache
+    tigr_scheduler.wire_adapter  tigr_wire Envelope/JSON -> LeaseIds, NodeReport
+"""
+
+from tigr_scheduler.model import TASK_PENDING, TASK_READY, TASK_LEASED, TASK_RUNNING, TASK_SUCCEEDED, TASK_FAILED, TASK_CANCELLED, TASK_EXPIRED, TASK_TYPES, DISPOSITION_ACCEPTED, DISPOSITION_DUPLICATE, DISPOSITION_STALE, MAX_ATTEMPTS_LIMIT, Reservation, ArtifactRef, TaskBudget, TaskNeeds, TaskSpec, CostComponent, is_terminal
+from tigr_scheduler.node import CLAIM_TARGET, CLAIM_FEATURE, CLAIM_MODULE, CLAIM_BACKEND, AVAILABILITY_AVAILABLE, AVAILABILITY_DRAINING, AVAILABILITY_QUARANTINED, ClaimEntry, CacheView, NodeMemory, NodeThermal, NodeLoad, NodeReport, status_lower
+from tigr_scheduler.lease import DEFAULT_MAX_LEASE_TTL_MS, Lease, LeaseIds, LeaseTable
+from tigr_scheduler.admission import QueuedTask, AdmissionQueue
+from tigr_scheduler.quota import QuotaPolicy, AdmitContext, thermal_rank, eligibility, thermal_check, memory_check, tenant_check, admit
+from tigr_scheduler.placement import CostModel, Placement, score, total_ms, admit_context, choose, round_robin_pick, mib_ceil
+from tigr_scheduler.retry import RetryPolicy, RetryDecision
+from tigr_scheduler.prefetch import Forecast, PrepareCmd, prefetch, evict_candidates
+from tigr_scheduler.scheduler import TaskRecord, Offer, SchedConfig, NodeBook, TaskBook, Scheduler

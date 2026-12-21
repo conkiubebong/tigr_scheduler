@@ -1,0 +1,124 @@
+"""Bounded admission queue with backpressure (docs/01 sections 6 and 7:
+"bounded per-tenant queues", "per-connection and per-request backpressure").
+
+The queue never grows past `capacity` entries in total or `per_tenant_cap`
+entries for one tenant. A full queue rejects the new work with
+`NO_CAPACITY/queue.full` (or `queue.tenant_full`) instead of accepting it
+silently; the caller turns that into a client-visible capacity error.
+A retried task re-enters the same bounded queue with a `not_before_ms`
+backoff time and is subject to the same bound.
+"""
+
+from tigr_wire.errors import WireError, no_error, wire_error
+
+
+class QueuedTask:
+    """One waiting task: FIFO by `seq`, released only once `now >= not_before_ms`."""
+    task_id: str
+    tenant: str
+    seq: int
+    enqueued_at_ms: int
+    not_before_ms: int
+
+    def __init__(self, task_id: str, tenant: str, seq: int, enqueued_at_ms: int, not_before_ms: int) -> None:
+        self.task_id = task_id
+        self.tenant = tenant
+        self.seq = seq
+        self.enqueued_at_ms = enqueued_at_ms
+        self.not_before_ms = not_before_ms
+
+
+class AdmissionQueue:
+    """A bounded FIFO with a per-tenant cap. `admitted`/`rejected` count offers."""
+    capacity: int
+    per_tenant_cap: int
+    items: list[QueuedTask]
+    admitted: int
+    rejected: int
+    _seq: int
+
+    def __init__(self, capacity: int, per_tenant_cap: int) -> None:
+        self.capacity = capacity
+        self.per_tenant_cap = per_tenant_cap
+        self.items = []
+        self.admitted = 0
+        self.rejected = 0
+        self._seq = 0
+
+    def size(self) -> int:
+        """Entries currently waiting."""
+        return len(self.items)
+
+    def tenant_size(self, tenant: str) -> int:
+        """Entries currently waiting for `tenant`."""
+        n: int = 0
+        i: int = 0
+        while i < len(self.items):
+            if self.items[i].tenant == tenant:
+                n = n + 1
+            i += 1
+        return n
+
+    def contains(self, task_id: str) -> bool:
+        """True if `task_id` is waiting."""
+        i: int = 0
+        while i < len(self.items):
+            if self.items[i].task_id == task_id:
+                return True
+            i += 1
+        return False
+
+    def offer(self, task_id: str, tenant: str, now_ms: int, not_before_ms: int) -> WireError:
+        """Enqueue, or reject with backpressure. Never blocks and never grows
+        past the bounds."""
+        if self.contains(task_id):
+            self.rejected = self.rejected + 1
+            return wire_error("INVALID_INPUT", "queue.duplicate")
+        if len(self.items) >= self.capacity:
+            self.rejected = self.rejected + 1
+            return wire_error("NO_CAPACITY", "queue.full")
+        if self.tenant_size(tenant) >= self.per_tenant_cap:
+            self.rejected = self.rejected + 1
+            return wire_error("NO_CAPACITY", "queue.tenant_full")
+        self._seq = self._seq + 1
+        q: QueuedTask = QueuedTask(task_id, tenant, self._seq, now_ms, not_before_ms)
+        self.items.append(q)
+        self.admitted = self.admitted + 1
+        return no_error()
+
+    def peek_ready(self, now_ms: int, skip: list[str]) -> str:
+        """The oldest waiting task whose backoff has elapsed and that is not in
+        `skip`, or "" if none. Does not remove it."""
+        best: int = -1
+        best_seq: int = 0
+        i: int = 0
+        while i < len(self.items):
+            if self.items[i].not_before_ms <= now_ms:
+                skipped: bool = False
+                k: int = 0
+                while k < len(skip):
+                    if skip[k] == self.items[i].task_id:
+                        skipped = True
+                    k += 1
+                if not skipped and (best < 0 or self.items[i].seq < best_seq):
+                    best = i
+                    best_seq = self.items[i].seq
+            i += 1
+        if best < 0:
+            return ""
+        return self.items[best].task_id
+
+    def remove(self, task_id: str) -> bool:
+        """Remove `task_id` if waiting. Returns whether it was there."""
+        kept: list[QueuedTask] = []
+        found: bool = False
+        i: int = 0
+        while i < len(self.items):
+            if self.items[i].task_id == task_id:
+                found = True
+            else:
+                q: QueuedTask = QueuedTask(self.items[i].task_id, self.items[i].tenant, self.items[i].seq, self.items[i].enqueued_at_ms, self.items[i].not_before_ms)
+                kept.append(q)
+            i += 1
+        self.items = kept
+        return found

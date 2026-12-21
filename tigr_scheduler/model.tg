@@ -1,0 +1,186 @@
+"""Task-side data the scheduler reads: the scheduler's view of a v1
+`TaskDescriptor` (contracts/v1/task-lifecycle.md section 1), its
+`Reservation`, the coordinator task states (section 3.1) and the cost terms
+recorded in `placement.cost_components` (section 6).
+
+Only the descriptor fields that placement, admission, leasing and retry need
+are carried. The full hashed descriptor (idempotency digest, pins, schemas)
+stays the planner's object; it is identical across attempts, so nothing here
+changes it.
+
+Every class with a list or class field has at most 8 fields (compiler gap:
+`--strict` native leaks a 9+ field object that holds a list or class field).
+Values passed in are copied with `clone()` before they are stored, because a
+parameter is a borrow and cannot be moved into a container under `--strict`.
+"""
+
+# Coordinator task states (task-lifecycle.md 3.1, docs/01 section 3, frozen).
+TASK_PENDING: str = "PENDING"
+TASK_READY: str = "READY"
+TASK_LEASED: str = "LEASED"
+TASK_RUNNING: str = "RUNNING"
+TASK_SUCCEEDED: str = "SUCCEEDED"
+TASK_FAILED: str = "FAILED"
+TASK_CANCELLED: str = "CANCELLED"
+TASK_EXPIRED: str = "EXPIRED"
+
+# TaskDescriptor.type, closed in v1.
+TASK_TYPES: list[str] = ["ROUTE", "RETRIEVE", "EXPERT_INFER", "COMPOSE", "VERIFY", "POLICY_GATE"]
+
+# RESULT_ACK.disposition values (wire.md section 3).
+DISPOSITION_ACCEPTED: str = "ACCEPTED"
+DISPOSITION_DUPLICATE: str = "DUPLICATE"
+DISPOSITION_STALE: str = "STALE"
+
+MAX_ATTEMPTS_LIMIT: int = 3
+
+
+def is_terminal(state: str) -> bool:
+    """True for the four immutable terminal task states."""
+    return state == TASK_SUCCEEDED or state == TASK_FAILED or state == TASK_CANCELLED or state == TASK_EXPIRED
+
+
+def in_list(x: str, xs: list[str]) -> bool:
+    """Linear membership test for a short list of strings."""
+    i: int = 0
+    while i < len(xs):
+        if xs[i] == x:
+            return True
+        i += 1
+    return False
+
+
+def copy_strs(xs: list[str]) -> list[str]:
+    """An owned element-by-element copy of a string list."""
+    out: list[str] = []
+    i: int = 0
+    while i < len(xs):
+        out.append(xs[i])
+        i += 1
+    return out
+
+
+class Reservation:
+    """`Reservation` of task-lifecycle.md section 1. All values are bytes except `lanes`."""
+    weight_bytes: int
+    workspace_bytes: int
+    kv_bytes: int
+    request_buffer_bytes: int
+    lanes: int
+    storage_bytes: int
+
+    def __init__(self, weight_bytes: int, workspace_bytes: int, kv_bytes: int, request_buffer_bytes: int, lanes: int, storage_bytes: int) -> None:
+        self.weight_bytes = weight_bytes
+        self.workspace_bytes = workspace_bytes
+        self.kv_bytes = kv_bytes
+        self.request_buffer_bytes = request_buffer_bytes
+        self.lanes = lanes
+        self.storage_bytes = storage_bytes
+
+    def memory_bytes(self) -> int:
+        """Resident memory this reservation holds on a node."""
+        return self.weight_bytes + self.workspace_bytes + self.kv_bytes + self.request_buffer_bytes
+
+    def clone(self) -> Reservation:
+        """An owned copy."""
+        return Reservation(self.weight_bytes, self.workspace_bytes, self.kv_bytes, self.request_buffer_bytes, self.lanes, self.storage_bytes)
+
+
+class ArtifactRef:
+    """The part of `ArtifactKey` the scheduler keys the cache on. `weights_digest`
+    is the tigr_modelcache digest (64 lowercase hex)."""
+    model_id: str
+    version: str
+    weights_digest: str
+
+    def __init__(self, model_id: str, version: str, weights_digest: str) -> None:
+        self.model_id = model_id
+        self.version = version
+        self.weights_digest = weights_digest
+
+    def clone(self) -> ArtifactRef:
+        """An owned copy."""
+        return ArtifactRef(self.model_id, self.version, self.weights_digest)
+
+
+class TaskBudget:
+    """`TaskDescriptor.budget` subset. `deadline_ms` is absolute on the
+    scheduler's monotonic clock (the coordinator converts the request's
+    remaining deadline once, at admission)."""
+    max_attempts: int
+    deadline_ms: int
+    max_input_tokens: int
+    max_output_tokens: int
+
+    def __init__(self, max_attempts: int, deadline_ms: int, max_input_tokens: int, max_output_tokens: int) -> None:
+        self.max_attempts = max_attempts
+        self.deadline_ms = deadline_ms
+        self.max_input_tokens = max_input_tokens
+        self.max_output_tokens = max_output_tokens
+
+    def clone(self) -> TaskBudget:
+        """An owned copy."""
+        return TaskBudget(self.max_attempts, self.deadline_ms, self.max_input_tokens, self.max_output_tokens)
+
+
+class TaskNeeds:
+    """What a node must have VERIFIED (capability.md section 4): the
+    descriptor's `required_features`, the modules the worker build imports,
+    and `backend_candidates`."""
+    required_features: list[str]
+    required_modules: list[str]
+    backend_candidates: list[str]
+
+    def __init__(self) -> None:
+        self.required_features = []
+        self.required_modules = []
+        self.backend_candidates = []
+
+    def clone(self) -> TaskNeeds:
+        """An owned copy."""
+        n: TaskNeeds = TaskNeeds()
+        n.required_features = copy_strs(self.required_features)
+        n.required_modules = copy_strs(self.required_modules)
+        n.backend_candidates = copy_strs(self.backend_candidates)
+        return n
+
+
+class TaskSpec:
+    """The scheduler's view of one `TaskDescriptor` (8 fields)."""
+    task_id: str
+    request_id: str
+    tenant: str
+    task_type: str
+    artifact: ArtifactRef
+    needs: TaskNeeds
+    reservation: Reservation
+    budget: TaskBudget
+
+    def __init__(self, task_id: str, request_id: str, tenant: str, task_type: str) -> None:
+        self.task_id = task_id
+        self.request_id = request_id
+        self.tenant = tenant
+        self.task_type = task_type
+        self.artifact = ArtifactRef("", "", "")
+        self.needs = TaskNeeds()
+        self.reservation = Reservation(0, 0, 0, 0, 1, 0)
+        self.budget = TaskBudget(1, 0, 0, 0)
+
+    def clone(self) -> TaskSpec:
+        """An owned deep copy."""
+        t: TaskSpec = TaskSpec(self.task_id, self.request_id, self.tenant, self.task_type)
+        t.artifact = self.artifact.clone()
+        t.needs = self.needs.clone()
+        t.reservation = self.reservation.clone()
+        t.budget = self.budget.clone()
+        return t
+
+
+class CostComponent:
+    """One `{name, value_ms}` entry of `placement.cost_components`."""
+    name: str
+    value_ms: int
+
+    def __init__(self, name: str, value_ms: int) -> None:
+        self.name = name
+        self.value_ms = value_ms

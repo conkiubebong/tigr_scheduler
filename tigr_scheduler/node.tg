@@ -1,0 +1,239 @@
+"""The scheduler's view of one worker's `CapabilityReport`
+(contracts/v1/capability.md section 1).
+
+Support statements are `Claim`s, never booleans: each `ClaimEntry` keeps the
+claim's `status` and its `compiler_commit`. `claim_status()` applies the
+report-hygiene downgrade of capability.md section 5: a `VERIFIED` claim whose
+`compiler_commit` differs from the toolchain that built the running worker,
+or that carries no commit at all, is read as `NOT_PROBED`. A missing claim is
+also `NOT_PROBED`. Nothing here assumes a platform from its name.
+
+Memory, storage and thermal values are the report's `Measurement`s reduced
+to an int, with -1 for `UNKNOWN`. They can be replaced by injected telemetry
+(`apply_telemetry`); the real device probes that produce them are task C02.
+"""
+
+from tigr_scheduler.model import in_list
+
+CLAIM_TARGET: str = "target"
+CLAIM_FEATURE: str = "feature"
+CLAIM_MODULE: str = "module"
+CLAIM_BACKEND: str = "backend"
+
+CLAIM_STATUSES: list[str] = ["VERIFIED", "BUILD_ONLY", "DECLARED", "NOT_PROBED", "BLOCKED", "FAILED", "UNSUPPORTED"]
+CLAIM_STATUSES_LOWER: list[str] = ["verified", "build_only", "declared", "not_probed", "blocked", "failed", "unsupported"]
+
+THERMAL_STATUSES: list[str] = ["NONE", "LIGHT", "MODERATE", "SEVERE", "CRITICAL", "UNKNOWN"]
+
+AVAILABILITY_AVAILABLE: str = "available"
+AVAILABILITY_DRAINING: str = "draining"
+AVAILABILITY_QUARANTINED: str = "quarantined"
+
+UNKNOWN_VALUE: int = -1
+
+
+def status_lower(status: str) -> str:
+    """The lowercase spelling of a ClaimStatus, used in
+    `CAPABILITY_UNVERIFIED` details such as `target.build_only`. An unknown
+    status maps to `not_probed`."""
+    i: int = 0
+    while i < len(CLAIM_STATUSES):
+        if CLAIM_STATUSES[i] == status:
+            return CLAIM_STATUSES_LOWER[i]
+        i += 1
+    return "not_probed"
+
+
+class ClaimEntry:
+    """One `{target|name|dtype, claim}` entry, reduced to what eligibility needs."""
+    kind: str
+    name: str
+    status: str
+    compiler_commit: str
+
+    def __init__(self, kind: str, name: str, status: str, compiler_commit: str) -> None:
+        self.kind = kind
+        self.name = name
+        self.status = status
+        self.compiler_commit = compiler_commit
+
+
+class CacheView:
+    """One `cache[]` entry: the node's `CacheState` for an artifact digest.
+    `pins` counts pins held by the worker's model cache (tigr_modelcache
+    `refcount`); `active_refs` counts active reservations (HOT)."""
+    digest: str
+    state: str
+    active_refs: int
+    pins: int
+    resident_bytes: int
+    last_use_age_ms: int
+    integrity: str
+
+    def __init__(self, digest: str, state: str) -> None:
+        self.digest = digest
+        self.state = state
+        self.active_refs = 0
+        self.pins = 0
+        self.resident_bytes = 0
+        self.last_use_age_ms = 0
+        self.integrity = "VERIFIED"
+
+
+class NodeMemory:
+    """`memory.observed_available`, `memory.total` and `storage.free` in bytes (-1 = UNKNOWN)."""
+    total_bytes: int
+    available_bytes: int
+    storage_free_bytes: int
+
+    def __init__(self, total_bytes: int, available_bytes: int, storage_free_bytes: int) -> None:
+        self.total_bytes = total_bytes
+        self.available_bytes = available_bytes
+        self.storage_free_bytes = storage_free_bytes
+
+
+class NodeThermal:
+    """`thermal.status` and `thermal.throttling`."""
+    status: str
+    throttling: bool
+
+    def __init__(self, status: str, throttling: bool) -> None:
+        self.status = status
+        self.throttling = throttling
+
+
+class NodeLoad:
+    """`load.queue_depth`, `load.availability`, plus the node's lane count
+    (`cpu.threads` or a configured lane limit)."""
+    queue_depth: int
+    availability: str
+    lanes_total: int
+
+    def __init__(self, queue_depth: int, availability: str, lanes_total: int) -> None:
+        self.queue_depth = queue_depth
+        self.availability = availability
+        self.lanes_total = lanes_total
+
+
+class NodeReport:
+    """The scheduler's copy of one worker's latest CapabilityReport (8 fields).
+    `node_id` is the worker id the session authenticated."""
+    node_id: str
+    running_target: str
+    compiler_commit: str
+    claims: list[ClaimEntry]
+    cache: list[CacheView]
+    memory: NodeMemory
+    thermal: NodeThermal
+    load: NodeLoad
+
+    def __init__(self, node_id: str, running_target: str, compiler_commit: str) -> None:
+        self.node_id = node_id
+        self.running_target = running_target
+        self.compiler_commit = compiler_commit
+        self.claims = []
+        self.cache = []
+        self.memory = NodeMemory(UNKNOWN_VALUE, UNKNOWN_VALUE, UNKNOWN_VALUE)
+        self.thermal = NodeThermal("UNKNOWN", False)
+        self.load = NodeLoad(0, AVAILABILITY_AVAILABLE, 1)
+
+    # ---------------------------------------------------------------- claims
+
+    def add_claim(self, kind: str, name: str, status: str, compiler_commit: str) -> None:
+        """Record or replace the claim for (kind, name)."""
+        i: int = 0
+        while i < len(self.claims):
+            if self.claims[i].kind == kind and self.claims[i].name == name:
+                self.claims[i].status = status
+                self.claims[i].compiler_commit = compiler_commit
+                return
+            i += 1
+        c: ClaimEntry = ClaimEntry(kind, name, status, compiler_commit)
+        self.claims.append(c)
+
+    def claim_status(self, kind: str, name: str) -> str:
+        """The effective ClaimStatus for (kind, name) after the section 5
+        downgrade. Missing claims are `NOT_PROBED`."""
+        i: int = 0
+        while i < len(self.claims):
+            if self.claims[i].kind == kind and self.claims[i].name == name:
+                st: str = self.claims[i].status
+                if st == "VERIFIED":
+                    commit: str = self.claims[i].compiler_commit
+                    if commit == "" or commit != self.compiler_commit:
+                        return "NOT_PROBED"
+                return st
+            i += 1
+        return "NOT_PROBED"
+
+    # ---------------------------------------------------------------- cache
+
+    def set_cache(self, digest: str, state: str, active_refs: int, pins: int, resident_bytes: int, last_use_age_ms: int) -> None:
+        """Record or replace the `cache[]` entry for `digest`."""
+        i: int = 0
+        while i < len(self.cache):
+            if self.cache[i].digest == digest:
+                self.cache[i].state = state
+                self.cache[i].active_refs = active_refs
+                self.cache[i].pins = pins
+                self.cache[i].resident_bytes = resident_bytes
+                self.cache[i].last_use_age_ms = last_use_age_ms
+                return
+            i += 1
+        v: CacheView = CacheView(digest, state)
+        v.active_refs = active_refs
+        v.pins = pins
+        v.resident_bytes = resident_bytes
+        v.last_use_age_ms = last_use_age_ms
+        self.cache.append(v)
+
+    def set_cache_integrity(self, digest: str, integrity: str) -> None:
+        """Set `integrity` (`VERIFIED|UNVERIFIED|FAILED`) on an existing entry."""
+        i: int = 0
+        while i < len(self.cache):
+            if self.cache[i].digest == digest:
+                self.cache[i].integrity = integrity
+                return
+            i += 1
+
+    def cache_state_of(self, digest: str) -> str:
+        """The CacheState of `digest` on this node; `ABSENT` when not listed.
+        A resident state whose integrity is not `VERIFIED` is read as `ERROR`:
+        a model that failed or skipped validation is never a warm hit."""
+        i: int = 0
+        while i < len(self.cache):
+            if self.cache[i].digest == digest:
+                if self.cache[i].integrity != "VERIFIED":
+                    return "ERROR"
+                return self.cache[i].state
+            i += 1
+        return "ABSENT"
+
+    # ---------------------------------------------------------------- telemetry
+
+    def apply_telemetry(self, thermal_status: str, throttling: bool, available_bytes: int) -> None:
+        """Replace thermal and memory values with an injected sample. An
+        unknown thermal spelling is stored as `UNKNOWN` (never `NONE`)."""
+        if in_list(thermal_status, THERMAL_STATUSES):
+            self.thermal.status = thermal_status
+        else:
+            self.thermal.status = "UNKNOWN"
+        self.thermal.throttling = throttling
+        self.memory.available_bytes = available_bytes
+
+    def clone(self) -> NodeReport:
+        """An owned deep copy."""
+        n: NodeReport = NodeReport(self.node_id, self.running_target, self.compiler_commit)
+        i: int = 0
+        while i < len(self.claims):
+            n.add_claim(self.claims[i].kind, self.claims[i].name, self.claims[i].status, self.claims[i].compiler_commit)
+            i += 1
+        j: int = 0
+        while j < len(self.cache):
+            n.set_cache(self.cache[j].digest, self.cache[j].state, self.cache[j].active_refs, self.cache[j].pins, self.cache[j].resident_bytes, self.cache[j].last_use_age_ms)
+            n.set_cache_integrity(self.cache[j].digest, self.cache[j].integrity)
+            j += 1
+        n.memory = NodeMemory(self.memory.total_bytes, self.memory.available_bytes, self.memory.storage_free_bytes)
+        n.thermal = NodeThermal(self.thermal.status, self.thermal.throttling)
+        n.load = NodeLoad(self.load.queue_depth, self.load.availability, self.load.lanes_total)
+        return n

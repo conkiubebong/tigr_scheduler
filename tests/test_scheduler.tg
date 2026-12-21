@@ -1,0 +1,588 @@
+"""tigr_scheduler core tests: lease/fence, admission backpressure, cache-aware
+placement (with a real tigr_modelcache), bounded retry, thermal/memory quota,
+prefetch/evict hooks, cancellation and deadlines. Single process, injected
+clocks and telemetry.
+
+    daomai run --path . --path tests --path E:\\github\\tigr_wire --path E:\\github\\tigr_modelcache --path E:\\github\\tigr_modelcache\\module tests/test_scheduler.tg
+"""
+
+import sys
+from testkit import Kit, repeat_char, verified_node, infer_task, COMMIT, MIB
+from tigr_wire.errors import WireError
+from tigr_modelcache import ModelCache, MemStore
+from tigr_scheduler import TaskSpec, NodeReport, LeaseIds, LeaseTable, Scheduler, Offer, QuotaPolicy, AdmitContext, CostModel, Placement, CostComponent, RetryPolicy, RetryDecision, Forecast, PrepareCmd, admit, choose, round_robin_pick, score, total_ms, prefetch, evict_candidates, CLAIM_TARGET, CLAIM_FEATURE, CLAIM_MODULE, DISPOSITION_ACCEPTED, DISPOSITION_DUPLICATE, DISPOSITION_STALE
+from tigr_scheduler.cachebridge import sync_node_cache
+
+GIB: int = 1024 * MIB
+
+
+def ids_for(s: Scheduler, o: Offer) -> LeaseIds:
+    """The lease identity a well-behaved worker echoes for offer `o` (worker
+    messages carry no coordinator_epoch: -1)."""
+    n: int = s.book.index_of(o.node_id)
+    return LeaseIds(o.task_id, o.lease_id, o.node_id, s.book.boots[n], o.attempt, o.fence, -1)
+
+
+def comp(cs: list[CostComponent], name: str) -> int:
+    i: int = 0
+    while i < len(cs):
+        if cs[i].name == name:
+            return cs[i].value_ms
+        i += 1
+    return -1
+
+
+# ------------------------------------------------------------------ 1. lease / fence
+
+def test_lease_fence(k: Kit) -> None:
+    d1: str = repeat_char("a", 64)
+    s: Scheduler = Scheduler(5, 8, 8)
+    na: NodeReport = verified_node("worker-a", 4 * GIB, 4)
+    nb: NodeReport = verified_node("worker-b", 4 * GIB, 4)
+    s.add_node(na, "boot-a1")
+    s.add_node(nb, "boot-b1")
+    t: TaskSpec = infer_task("task-1", "tenant-x", d1, 100, 3, 100000)
+    k.err("lease: submit", s.submit(t, 0), "ok")
+    offers1: list[Offer] = s.dispatch(0)
+    k.eqi("lease: one offer", len(offers1), 1)
+    k.eq("lease: attempt 1 on worker-a (tie -> lower id)", offers1[0].node_id, "worker-a")
+    k.eqi("lease: fence 1", offers1[0].fence, 1)
+    k.eqi("lease: epoch 5", offers1[0].coordinator_epoch, 5)
+    ids1: LeaseIds = ids_for(s, offers1[0])
+    k.err("lease: ack attempt 1", s.on_ack(ids1), "ok")
+    k.eq("lease: RUNNING", s.state_of("task-1"), "RUNNING")
+    k.eqi("lease: ledger holds 116 MiB on a", s.leases.reserved_bytes_on("worker-a"), 116 * MIB)
+
+    # Lease TTL elapses without renewal: attempt 1 is fenced, task READY again.
+    s.tick(10000)
+    k.eq("lease: expired -> READY", s.state_of("task-1"), "READY")
+    k.eqi("lease: reservation on a stays counted until worker cleanup", s.leases.reserved_bytes_on("worker-a"), 116 * MIB)
+    offers2: list[Offer] = s.dispatch(20000)
+    k.eqi("lease: re-offer", len(offers2), 1)
+    k.eqi("lease: attempt 2", offers2[0].attempt, 2)
+    k.eqi("lease: fence strictly increases", offers2[0].fence, 2)
+    k.eq("lease: retry prefers another node", offers2[0].node_id, "worker-b")
+    ids2: LeaseIds = ids_for(s, offers2[0])
+
+    # The zombie attempt 1 now reports: everything it sends is stale.
+    k.eq("lease: late result from fenced attempt is STALE", s.on_result(ids1, True, "", "", 20001), DISPOSITION_STALE)
+    k.eq("lease: stale result did not change state", s.state_of("task-1"), "LEASED")
+    k.err("lease: stale progress", s.on_progress(ids1), "LEASE_STALE/fence.old")
+    k.err("lease: stale ack", s.on_ack(ids1), "LEASE_STALE/fence.old")
+    k.err("lease: renew with old fence ignored", s.leases.renew("task-1", offers2[0].lease_id, 1, 5000, 20002), "LEASE_STALE/fence.old")
+    forged: LeaseIds = LeaseIds("task-1", offers2[0].lease_id, "worker-b", "boot-b0", 2, 2, -1)
+    k.err("lease: same lease, other boot", s.on_progress(forged), "LEASE_STALE/boot.changed")
+    wrong_epoch: LeaseIds = LeaseIds("task-1", offers2[0].lease_id, "worker-b", "boot-b1", 2, 2, 4)
+    k.err("lease: explicit old epoch", s.on_progress(wrong_epoch), "LEASE_STALE/epoch.mismatch")
+
+    k.err("lease: ack attempt 2", s.on_ack(ids2), "ok")
+    k.err("lease: renew same fence", s.leases.renew("task-1", offers2[0].lease_id, 2, 99999, 20003), "ok")
+    li: int = s.leases.active_index("task-1")
+    k.eqi("lease: ttl clamped to max_lease_ttl_ms", s.leases.leases[li].ttl_ms, 15000)
+    k.eq("lease: matching result ACCEPTED", s.on_result(ids2, True, "", "", 20010), DISPOSITION_ACCEPTED)
+    k.eq("lease: SUCCEEDED", s.state_of("task-1"), "SUCCEEDED")
+    k.eq("lease: replay DUPLICATE", s.on_result(ids2, True, "", "", 20011), DISPOSITION_DUPLICATE)
+    k.eq("lease: zombie after success still STALE", s.on_result(ids1, False, "INTERNAL", "assert", 20012), DISPOSITION_STALE)
+    k.eq("lease: terminal is immutable", s.state_of("task-1"), "SUCCEEDED")
+    k.eqi("lease: b reclaimed at accepted terminal result", s.leases.reserved_bytes_on("worker-b"), 0)
+    still: list[str] = []
+    still.append(offers1[0].lease_id)
+    k.eqi("lease: heartbeat still lists old lease -> nothing released", s.leases.confirm_cleanup("worker-a", still), 0)
+    none_listed: list[str] = []
+    k.eqi("lease: heartbeat without it -> released", s.leases.confirm_cleanup("worker-a", none_listed), 1)
+    k.eqi("lease: a reclaimed", s.leases.reserved_bytes_on("worker-a"), 0)
+    k.eqi("lease: no new grant after accepted result", s.leases.grant("task-1", "tenant-x", "worker-a", "boot-a1", 3, 1000, 30000, 0, 1), -1)
+
+    # Worker restart: new boot_id fences its attempts.
+    t2: TaskSpec = infer_task("task-2", "tenant-x", d1, 100, 3, 100000)
+    s.submit(t2, 30000)
+    offers3: list[Offer] = s.dispatch(30000)
+    ids3: LeaseIds = ids_for(s, offers3[0])
+    s.on_ack(ids3)
+    k.eqi("boot: restart affects one task", s.set_boot(offers3[0].node_id, "boot-new", 30100), 1)
+    k.eq("boot: task READY again", s.state_of("task-2"), "READY")
+    k.eq("boot: old-boot result STALE", s.on_result(ids3, True, "", "", 30200), DISPOSITION_STALE)
+
+    # Coordinator restart: epoch bump fences every lease.
+    offers4: list[Offer] = s.dispatch(40000)
+    k.eqi("epoch: re-offer after boot change", len(offers4), 1)
+    ids4: LeaseIds = ids_for(s, offers4[0])
+    k.eqi("epoch: restart affects one task", s.coordinator_restart(40100), 1)
+    k.eqi("epoch: epoch bumped", s.leases.coordinator_epoch, 6)
+    k.eq("epoch: old-epoch result STALE", s.on_result(ids4, True, "", "", 40200), DISPOSITION_STALE)
+    offers5: list[Offer] = s.dispatch(50000)
+    k.eqi("epoch: new lease carries epoch 6", offers5[0].coordinator_epoch, 6)
+    k.check("epoch: fence keeps increasing across epochs", offers5[0].fence > offers4[0].fence)
+
+
+# ------------------------------------------------------------------ 2. admission / backpressure
+
+def test_admission_backpressure(k: Kit) -> None:
+    d1: str = repeat_char("b", 64)
+    s: Scheduler = Scheduler(1, 3, 2)
+    t1: TaskSpec = infer_task("q1", "tenant-a", d1, 10, 1, 100000)
+    t2: TaskSpec = infer_task("q2", "tenant-a", d1, 10, 1, 100000)
+    t3: TaskSpec = infer_task("q3", "tenant-a", d1, 10, 1, 100000)
+    t4: TaskSpec = infer_task("q4", "tenant-b", d1, 10, 1, 100000)
+    t5: TaskSpec = infer_task("q5", "tenant-b", d1, 10, 1, 100000)
+    k.err("adm: q1", s.submit(t1, 0), "ok")
+    k.err("adm: q2", s.submit(t2, 0), "ok")
+    k.err("adm: q3 over tenant cap", s.submit(t3, 0), "NO_CAPACITY/queue.tenant_full")
+    k.err("adm: q4 other tenant", s.submit(t4, 0), "ok")
+    k.err("adm: q5 queue full", s.submit(t5, 0), "NO_CAPACITY/queue.full")
+    k.eqi("adm: queue bounded at capacity", s.queue.size(), 3)
+    k.eqi("adm: two rejections counted", s.queue.rejected, 2)
+    k.eq("adm: rejected task not recorded", s.state_of("q5"), "")
+    k.err("adm: duplicate id refused", s.submit(t1, 0), "INVALID_INPUT/task.duplicate")
+    bad: TaskSpec = infer_task("q6", "tenant-c", d1, 10, 4, 100000)
+    k.err("adm: max_attempts 4 refused", s.submit(bad, 0), "MALFORMED/int.range")
+    offers0: list[Offer] = s.dispatch(0)
+    k.eqi("adm: no nodes -> no offers", len(offers0), 0)
+    k.eq("adm: unplaceable task stays READY", s.state_of("q1"), "READY")
+    k.eqi("adm: and stays queued", s.queue.size(), 3)
+    n: NodeReport = verified_node("node-1", 4 * GIB, 1)
+    s.add_node(n, "boot-1")
+    offers1: list[Offer] = s.dispatch(1)
+    k.eqi("adm: one lane -> one offer", len(offers1), 1)
+    k.eq("adm: FIFO order", offers1[0].task_id, "q1")
+    k.eqi("adm: two still queued", s.queue.size(), 2)
+    k.eq("adm: q2 waits for a lane", s.state_of("q2"), "READY")
+    k.eq("adm: q2 last error is lanes", s.last_error("q2"), "NO_CAPACITY/lanes")
+    k.err("adm: freed slot admits again", s.submit(t3, 2), "ok")
+
+
+# ------------------------------------------------------------------ 3. cache-aware placement
+
+def test_cache_aware_placement(k: Kit) -> None:
+    d1: str = repeat_char("c", 64)
+    policy: QuotaPolicy = QuotaPolicy()
+    cost: CostModel = CostModel()
+    table: LeaseTable = LeaseTable(1, 15000)
+    na: NodeReport = verified_node("node-a", 8 * GIB, 4)
+    nb: NodeReport = verified_node("node-b", 8 * GIB, 4)
+    nc: NodeReport = verified_node("node-c", 8 * GIB, 4)
+    nb.set_cache(d1, "COLD", 0, 0, 0, 1000)
+    nc.set_cache(d1, "WARM", 0, 0, 100 * MIB, 10)
+    nodes: list[NodeReport] = []
+    nodes.append(na)
+    nodes.append(nb)
+    nodes.append(nc)
+    fails: list[int] = [0, 0, 0]
+    avoid: list[str] = []
+    t: TaskSpec = infer_task("p1", "tenant-x", d1, 100, 1, 100000)
+    p: Placement = choose(t, nodes, fails, avoid, table, policy, cost)
+    k.eq("place: WARM node chosen", p.node_id, "node-c")
+    k.eq("place: cache state recorded", p.cache_state, "WARM")
+    k.eqi("place: warm load_ms 0", comp(p.components, "load_ms"), 0)
+    k.eqi("place: warm transfer_ms 0", comp(p.components, "transfer_ms"), 0)
+    k.eqi("place: six cost components", len(p.components), 6)
+    rr: int = round_robin_pick(0, t, nodes, table, policy)
+    k.eq("place: round-robin picks the cold node", nodes[rr].node_id, "node-a")
+    sa: list[CostComponent] = score(t, nodes[0], "ABSENT", 0, 0, cost)
+    sb: list[CostComponent] = score(t, nodes[1], "COLD", 0, 0, cost)
+    sc: list[CostComponent] = score(t, nodes[2], "WARM", 0, 0, cost)
+    k.eqi("place: ABSENT cost (fetch+load+infer)", total_ms(sa), 11000)
+    k.eqi("place: COLD cost (load+infer)", total_ms(sb), 3000)
+    k.eqi("place: WARM cost (infer)", total_ms(sc), 1000)
+
+    # Three tasks for the same model through the scheduler vs round-robin.
+    s: Scheduler = Scheduler(1, 8, 8)
+    c0: NodeReport = nodes[0].clone()
+    c1: NodeReport = nodes[1].clone()
+    c2: NodeReport = nodes[2].clone()
+    s.add_node(c0, "ba")
+    s.add_node(c1, "bb")
+    s.add_node(c2, "bc")
+    j: int = 0
+    while j < 3:
+        tj: TaskSpec = infer_task("p-" + str(j), "tenant-x", d1, 100, 1, 100000)
+        s.submit(tj, 0)
+        j += 1
+    offers: list[Offer] = s.dispatch(0)
+    k.eqi("place: three offers", len(offers), 3)
+    aware_cost: int = 0
+    warm_hits: int = 0
+    m: int = 0
+    while m < len(offers):
+        aware_cost = aware_cost + offers[m].total_ms
+        if offers[m].cache_state == "WARM":
+            warm_hits = warm_hits + 1
+        m += 1
+    k.eqi("place: cache-aware: 3 of 3 warm hits", warm_hits, 3)
+    k.eqi("place: cache-aware total (1000+1500+2000)", aware_cost, 4500)
+    rr_cost: int = total_ms(sa) + total_ms(sb) + total_ms(sc)
+    k.eqi("place: round-robin total over a,b,c", rr_cost, 15000)
+    k.check("place: cache-aware beats round-robin", aware_cost < rr_cost)
+
+    # Not blind affinity: a deeply queued WARM node loses to an idle COLD one.
+    busy: NodeReport = verified_node("node-c", 8 * GIB, 4)
+    busy.set_cache(d1, "WARM", 0, 0, 100 * MIB, 10)
+    busy.load.queue_depth = 100
+    nodes2: list[NodeReport] = []
+    nb2: NodeReport = nodes[1].clone()
+    nodes2.append(nb2)
+    nodes2.append(busy)
+    fails2: list[int] = [0, 0]
+    p2: Placement = choose(t, nodes2, fails2, avoid, table, policy, cost)
+    k.eq("place: idle COLD beats WARM with queue 100", p2.node_id, "node-b")
+
+    # Eligibility comes from verified claims only.
+    arm: NodeReport = NodeReport("phone-1", "android-arm64", COMMIT)
+    arm.add_claim(CLAIM_TARGET, "android-arm64", "BUILD_ONLY", COMMIT)
+    arm.set_cache(d1, "WARM", 0, 0, 100 * MIB, 1)
+    stale: NodeReport = verified_node("node-stale", 8 * GIB, 4)
+    stale.add_claim(CLAIM_FEATURE, "mem.f32_scalar", "VERIFIED", "0000000000000000000000000000000000000000")
+    stale.set_cache(d1, "WARM", 0, 0, 100 * MIB, 1)
+    decl: NodeReport = verified_node("node-decl", 8 * GIB, 4)
+    decl.add_claim(CLAIM_MODULE, "tigr_wire", "DECLARED", "")
+    ctx0: AdmitContext = AdmitContext(0, 0, 0, 0, 0)
+    k.err("elig: BUILD_ONLY target", admit(t, arm, ctx0, policy), "CAPABILITY_UNVERIFIED/target.build_only")
+    k.err("elig: claim from another compiler commit downgraded", admit(t, stale, ctx0, policy), "CAPABILITY_UNVERIFIED/feature.not_probed")
+    k.err("elig: DECLARED module is not evidence", admit(t, decl, ctx0, policy), "CAPABILITY_UNVERIFIED/module.declared")
+    policy.implied_features.append("wire.tls")
+    k.err("elig: implied feature must be VERIFIED", admit(t, nodes[0], ctx0, policy), "CAPABILITY_UNVERIFIED/feature.not_probed")
+    policy.implied_features = []
+    nodes3: list[NodeReport] = []
+    nodes3.append(arm)
+    nodes3.append(stale)
+    nodes3.append(decl)
+    na3: NodeReport = nodes[0].clone()
+    nodes3.append(na3)
+    fails3: list[int] = [0, 0, 0, 0]
+    p3: Placement = choose(t, nodes3, fails3, avoid, table, policy, cost)
+    k.eq("elig: only the verified node is placed, despite WARM elsewhere", p3.node_id, "node-a")
+    k.eqi("elig: three rejected", p3.rejected, 3)
+    bad_integrity: NodeReport = verified_node("node-bad", 8 * GIB, 4)
+    bad_integrity.set_cache(d1, "WARM", 0, 0, 100 * MIB, 1)
+    bad_integrity.set_cache_integrity(d1, "FAILED")
+    k.eq("elig: WARM with failed integrity reads ERROR", bad_integrity.cache_state_of(d1), "ERROR")
+
+
+def test_placement_with_modelcache(k: Kit) -> None:
+    """Node cache views built from real tigr_modelcache instances."""
+    mc_a: ModelCache = ModelCache(MemStore(), 1 << 20)
+    mc_b: ModelCache = ModelCache(MemStore(), 1 << 20)
+    weights: list[int] = []
+    i: int = 0
+    while i < 4096:
+        weights.append(i % 251)
+        i += 1
+    digest: str = mc_b.put(weights)
+    k.eqi("mc: digest is a sha256", len(digest), 64)
+    na: NodeReport = verified_node("node-a", 8 * GIB, 4)
+    nb: NodeReport = verified_node("node-b", 8 * GIB, 4)
+    k.eq("mc: a has nothing (a claimed WARM is refused)", sync_node_cache(na, mc_a, digest, "WARM", 0, 0, 0), "ABSENT")
+    k.eq("mc: b verified COLD + resident -> WARM", sync_node_cache(nb, mc_b, digest, "WARM", 0, 4096, 5), "WARM")
+    nodes: list[NodeReport] = []
+    nodes.append(na)
+    nodes.append(nb)
+    fails: list[int] = [0, 0]
+    avoid: list[str] = []
+    table: LeaseTable = LeaseTable(1, 15000)
+    policy: QuotaPolicy = QuotaPolicy()
+    cost: CostModel = CostModel()
+    t: TaskSpec = infer_task("mc-1", "tenant-x", digest, 100, 1, 100000)
+    p: Placement = choose(t, nodes, fails, avoid, table, policy, cost)
+    k.eq("mc: placed where tigr_modelcache holds the digest", p.node_id, "node-b")
+    k.eqi("mc: round-robin would pick node-a", round_robin_pick(0, t, nodes, table, policy), 0)
+    mc_b.pin(digest)
+    sync_node_cache(nodes[1], mc_b, digest, "WARM", 0, 4096, 5)
+    ev: list[str] = evict_candidates(nodes[1])
+    k.eqi("mc: pinned model is not an eviction candidate", len(ev), 0)
+    mc_b.unpin(digest)
+    sync_node_cache(nodes[1], mc_b, digest, "WARM", 0, 4096, 5)
+    ev2: list[str] = evict_candidates(nodes[1])
+    k.eqi("mc: unpinned WARM model is a candidate", len(ev2), 1)
+
+
+# ------------------------------------------------------------------ 4. retry
+
+def test_retry_bounded(k: Kit) -> None:
+    rp: RetryPolicy = RetryPolicy(100, 1000, 0, 1)
+    k.eqi("retry: backoff 1", rp.backoff_ms(1), 100)
+    k.eqi("retry: backoff 2", rp.backoff_ms(2), 200)
+    k.eqi("retry: backoff 3", rp.backoff_ms(3), 400)
+    k.eqi("retry: backoff capped", rp.backoff_ms(10), 1000)
+    rj: RetryPolicy = RetryPolicy(100, 1000, 20, 42)
+    b1: int = rj.backoff_ms(1)
+    k.check("retry: jitter within 20%", b1 >= 100 and b1 <= 120)
+    d1: RetryDecision = rp.decide("NO_CAPACITY", "mem.reserve", 1, 3, 0, 100000, 0)
+    k.check("retry: NO_CAPACITY retries", d1.retry and d1.avoid_node)
+    d2: RetryDecision = rp.decide("NO_CAPACITY", "mem.reserve", 3, 3, 0, 100000, 0)
+    k.eq("retry: stops at max_attempts", d2.reason, "no_retry.max_attempts")
+    d3: RetryDecision = rp.decide("TIMEOUT", "deadline", 1, 3, 0, 100000, 0)
+    k.eq("retry: request deadline not retried", d3.reason, "no_retry.timeout_deadline")
+    d4: RetryDecision = rp.decide("DIGEST_FAILED", "weights", 1, 3, 0, 100000, 0)
+    k.eq("retry: DIGEST_FAILED not retried", d4.reason, "no_retry.code")
+    d5: RetryDecision = rp.decide("THERMAL", "thermal.severe", 1, 3, 0, 50, 0)
+    k.eq("retry: no retry past the deadline", d5.reason, "no_retry.deadline")
+    d6: RetryDecision = rp.decide("INTERNAL", "assert", 1, 3, 0, 100000, 0)
+    k.check("retry: INTERNAL once, quarantine", d6.retry and d6.quarantine_node)
+    d7: RetryDecision = rp.decide("INTERNAL", "assert", 2, 3, 0, 100000, 1)
+    k.eq("retry: INTERNAL not twice", d7.reason, "no_retry.internal_once")
+    d8: RetryDecision = rp.decide("FUTURE_CODE", "x", 1, 3, 0, 100000, 0)
+    k.check("retry: unknown code not retried", not d8.retry)
+
+    d0: str = repeat_char("d", 64)
+    s: Scheduler = Scheduler(1, 8, 8)
+    na: NodeReport = verified_node("node-a", 8 * GIB, 4)
+    nb: NodeReport = verified_node("node-b", 8 * GIB, 4)
+    s.add_node(na, "ba")
+    s.add_node(nb, "bb")
+    t: TaskSpec = infer_task("r1", "tenant-x", d0, 100, 2, 1000000)
+    s.submit(t, 0)
+    o1: list[Offer] = s.dispatch(0)
+    ids1: LeaseIds = ids_for(s, o1[0])
+    k.err("retry: nack 1", s.on_nack(ids1, "NO_CAPACITY", "mem.reserve", 0), "ok")
+    k.eq("retry: READY after first nack", s.state_of("r1"), "READY")
+    k.eqi("retry: nack released reservation now", s.leases.reserved_bytes_on(o1[0].node_id), 0)
+    o_early: list[Offer] = s.dispatch(0)
+    k.eqi("retry: backoff holds the task", len(o_early), 0)
+    o2: list[Offer] = s.dispatch(5000)
+    k.eqi("retry: second attempt offered", len(o2), 1)
+    k.eqi("retry: attempt 2", o2[0].attempt, 2)
+    k.check("retry: on another node", o2[0].node_id != o1[0].node_id)
+    ids2: LeaseIds = ids_for(s, o2[0])
+    s.on_nack(ids2, "NO_CAPACITY", "mem.reserve", 5000)
+    k.eq("retry: FAILED at max_attempts=2", s.state_of("r1"), "FAILED")
+    o3: list[Offer] = s.dispatch(900000)
+    k.eqi("retry: never a third attempt", len(o3), 0)
+    k.eqi("retry: attempts used", s.attempt_of("r1"), 2)
+
+    t2: TaskSpec = infer_task("r2", "tenant-x", d0, 100, 3, 1000000)
+    s.submit(t2, 0)
+    o4: list[Offer] = s.dispatch(1000000 - 900000)
+    ids4: LeaseIds = ids_for(s, o4[0])
+    s.on_ack(ids4)
+    k.eq("retry: failure result accepted", s.on_result(ids4, False, "MALFORMED", "field.missing", 100001), DISPOSITION_ACCEPTED)
+    k.eq("retry: MALFORMED -> FAILED at once", s.state_of("r2"), "FAILED")
+    k.eq("retry: replayed failure is DUPLICATE", s.on_result(ids4, False, "MALFORMED", "field.missing", 100002), DISPOSITION_DUPLICATE)
+
+    t3: TaskSpec = infer_task("r3", "tenant-x", d0, 100, 3, 1000000)
+    s.submit(t3, 200000)
+    o5: list[Offer] = s.dispatch(200000)
+    ids5: LeaseIds = ids_for(s, o5[0])
+    s.on_ack(ids5)
+    s.on_result(ids5, False, "MODEL_ERROR", "logits.nonfinite", 200001)
+    k.eq("retry: MODEL_ERROR retried once", s.state_of("r3"), "READY")
+    o6: list[Offer] = s.dispatch(210000)
+    k.check("retry: MODEL_ERROR retry on a different node", o6[0].node_id != o5[0].node_id)
+    ids6: LeaseIds = ids_for(s, o6[0])
+    s.on_ack(ids6)
+    s.on_result(ids6, False, "MODEL_ERROR", "logits.nonfinite", 210001)
+    k.eq("retry: second MODEL_ERROR -> FAILED", s.state_of("r3"), "FAILED")
+    k.eqi("retry: stopped at attempt 2 of 3", s.attempt_of("r3"), 2)
+
+    t4: TaskSpec = infer_task("r4", "tenant-x", d0, 100, 1, 1000000)
+    s.submit(t4, 300000)
+    o7: list[Offer] = s.dispatch(300000)
+    k.eqi("retry: r4 offered", len(o7), 1)
+    s.tick(302000)
+    k.eq("retry: no ACK within ack_timeout and max_attempts=1 -> FAILED", s.state_of("r4"), "FAILED")
+    k.eq("retry: ack timeout recorded", s.last_error("r4"), "TIMEOUT/lease.ttl")
+
+
+# ------------------------------------------------------------------ 5. thermal / memory quota
+
+def test_thermal_memory_quota(k: Kit) -> None:
+    d0: str = repeat_char("e", 64)
+    policy: QuotaPolicy = QuotaPolicy()
+    t: TaskSpec = infer_task("h1", "tenant-x", d0, 600, 1, 100000)
+    ctx0: AdmitContext = AdmitContext(0, 0, 0, 0, 0)
+    n: NodeReport = verified_node("node-h", 8 * GIB, 4)
+    k.err("quota: NONE admitted", admit(t, n, ctx0, policy), "ok")
+    n.apply_telemetry("LIGHT", False, 8 * GIB)
+    k.err("quota: LIGHT admitted", admit(t, n, ctx0, policy), "ok")
+    n.apply_telemetry("MODERATE", False, 8 * GIB)
+    k.err("quota: MODERATE refused", admit(t, n, ctx0, policy), "THERMAL/thermal.moderate")
+    n.apply_telemetry("SEVERE", False, 8 * GIB)
+    k.err("quota: SEVERE refused", admit(t, n, ctx0, policy), "THERMAL/thermal.severe")
+    n.apply_telemetry("CRITICAL", False, 8 * GIB)
+    k.err("quota: CRITICAL refused", admit(t, n, ctx0, policy), "THERMAL/thermal.critical")
+    n.apply_telemetry("NONE", True, 8 * GIB)
+    k.err("quota: throttling refused", admit(t, n, ctx0, policy), "THERMAL/thermal.throttling")
+    n.apply_telemetry("bogus", False, 8 * GIB)
+    k.eq("quota: unknown spelling stored as UNKNOWN", n.thermal.status, "UNKNOWN")
+    k.err("quota: UNKNOWN admits the first lease", admit(t, n, ctx0, policy), "ok")
+    ctx1: AdmitContext = AdmitContext(0, 1, 1, 0, 0)
+    k.err("quota: UNKNOWN is conservative, not NONE", admit(t, n, ctx1, policy), "THERMAL/thermal.unknown")
+
+    m: NodeReport = verified_node("node-m", 1000 * MIB, 4)
+    k.err("quota: 616 MiB fits in 1000 MiB", admit(t, m, ctx0, policy), "ok")
+    ctx616: AdmitContext = AdmitContext(616 * MIB, 1, 1, 0, 0)
+    k.err("quota: second 616 MiB does not fit", admit(t, m, ctx616, policy), "NO_CAPACITY/mem.reserve")
+    policy.memory_guard_bytes = 400 * MIB
+    k.err("quota: guard headroom applies", admit(t, m, ctx0, policy), "NO_CAPACITY/mem.reserve")
+    policy.memory_guard_bytes = 0
+    m.apply_telemetry("NONE", False, -1)
+    k.err("quota: unmeasured memory refused", admit(t, m, ctx0, policy), "NO_CAPACITY/mem.unmeasured")
+    m.apply_telemetry("NONE", False, 1000 * MIB)
+    m.load.availability = "draining"
+    k.err("quota: draining node refused", admit(t, m, ctx0, policy), "NO_CAPACITY/node.draining")
+    m.load.availability = "available"
+    policy.tenant_max_active = 1
+    ctx_t: AdmitContext = AdmitContext(0, 0, 0, 0, 1)
+    k.err("quota: tenant lease quota", admit(t, m, ctx_t, policy), "NO_CAPACITY/quota.tenant_leases")
+    policy.tenant_max_active = -1
+    policy.tenant_max_bytes = 1000 * MIB
+    ctx_tb: AdmitContext = AdmitContext(0, 0, 0, 616 * MIB, 1)
+    k.err("quota: tenant byte quota", admit(t, m, ctx_tb, policy), "NO_CAPACITY/quota.tenant_bytes")
+
+    # Through the scheduler: memory backpressure then release.
+    s: Scheduler = Scheduler(1, 8, 8)
+    mm: NodeReport = verified_node("node-m", 1000 * MIB, 4)
+    s.add_node(mm, "bm")
+    ta: TaskSpec = infer_task("m1", "tenant-x", d0, 600, 1, 100000)
+    tb: TaskSpec = infer_task("m2", "tenant-x", d0, 600, 1, 100000)
+    s.submit(ta, 0)
+    s.submit(tb, 0)
+    o1: list[Offer] = s.dispatch(0)
+    k.eqi("quota: only one 616 MiB task fits", len(o1), 1)
+    k.eq("quota: m2 waits", s.state_of("m2"), "READY")
+    k.eq("quota: m2 reason", s.last_error("m2"), "NO_CAPACITY/mem.reserve")
+    ids1: LeaseIds = ids_for(s, o1[0])
+    s.on_ack(ids1)
+    s.on_result(ids1, True, "", "", 100)
+    o2: list[Offer] = s.dispatch(200)
+    k.eqi("quota: released reservation admits m2", len(o2), 1)
+
+    # Through the scheduler: injected thermal signal blocks, then clears.
+    s2: Scheduler = Scheduler(1, 8, 8)
+    hn: NodeReport = verified_node("node-hot", 8 * GIB, 4)
+    s2.add_node(hn, "bh")
+    s2.book.nodes[0].apply_telemetry("SEVERE", False, 8 * GIB)
+    tc: TaskSpec = infer_task("th1", "tenant-x", d0, 100, 1, 100000)
+    s2.submit(tc, 0)
+    o3: list[Offer] = s2.dispatch(0)
+    k.eqi("quota: SEVERE node gets no work", len(o3), 0)
+    k.eq("quota: task waits READY", s2.state_of("th1"), "READY")
+    k.eq("quota: reason THERMAL", s2.last_error("th1"), "THERMAL/thermal.severe")
+    s2.book.nodes[0].apply_telemetry("NONE", False, 8 * GIB)
+    o4: list[Offer] = s2.dispatch(10)
+    k.eqi("quota: cooled node gets the task", len(o4), 1)
+
+
+# ------------------------------------------------------------------ 6. prefetch / evict
+
+def test_prefetch_evict(k: Kit) -> None:
+    d0: str = repeat_char("f", 64)
+    policy: QuotaPolicy = QuotaPolicy()
+    table: LeaseTable = LeaseTable(1, 15000)
+    na: NodeReport = verified_node("node-a", 4 * GIB, 4)
+    na.set_cache(d0, "COLD", 0, 0, 0, 100)
+    nb: NodeReport = verified_node("node-b", 4 * GIB, 4)
+    nc: NodeReport = verified_node("node-c", 4 * GIB, 4)
+    nc.set_cache(d0, "WARM", 0, 0, 100 * MIB, 1)
+    nd: NodeReport = verified_node("node-d", 50 * MIB, 4)
+    nd.set_cache(d0, "COLD", 0, 0, 0, 100)
+    ne: NodeReport = verified_node("node-e", 4 * GIB, 4)
+    ne.set_cache(d0, "COLD", 0, 0, 0, 100)
+    ne.apply_telemetry("SEVERE", False, 4 * GIB)
+    nodes: list[NodeReport] = []
+    nodes.append(na)
+    nodes.append(nb)
+    nodes.append(nc)
+    nodes.append(nd)
+    nodes.append(ne)
+    fc: Forecast = Forecast()
+    t: TaskSpec = infer_task("f1", "tenant-x", d0, 100, 1, 100000)
+    fc.add(t, 3)
+    cmds: list[PrepareCmd] = prefetch(fc, nodes, table, policy, 8, 3)
+    k.eqi("prefetch: two commands", len(cmds), 2)
+    k.eq("prefetch: load on COLD node with free memory", cmds[0].node_id + ":" + cmds[0].target_state, "node-a:WARM")
+    k.eq("prefetch: fetch on ABSENT node", cmds[1].node_id + ":" + cmds[1].target_state, "node-b:COLD")
+    hot_seen: bool = False
+    hot_node: bool = False
+    i: int = 0
+    while i < len(cmds):
+        if cmds[i].target_state == "HOT":
+            hot_seen = True
+        if cmds[i].node_id == "node-d" or cmds[i].node_id == "node-e":
+            hot_node = True
+        i += 1
+    k.check("prefetch: never commands HOT", not hot_seen)
+    k.check("prefetch: skips no-memory and SEVERE nodes", not hot_node)
+    one: list[PrepareCmd] = prefetch(fc, nodes, table, policy, 1, 3)
+    k.eqi("prefetch: bounded by max_prefetches", len(one), 1)
+    # Active work holds most of node-a's memory: prefetch must not take it.
+    table.grant("busy", "tenant-y", "node-a", "boot", 1, 10000, 0, 4 * GIB - 50 * MIB, 1)
+    cmds2: list[PrepareCmd] = prefetch(fc, nodes, table, policy, 8, 3)
+    a_warm: bool = False
+    j: int = 0
+    while j < len(cmds2):
+        if cmds2[j].node_id == "node-a" and cmds2[j].target_state == "WARM":
+            a_warm = True
+        j += 1
+    k.check("prefetch: never takes memory reserved for active work", not a_warm)
+    fc2: Forecast = Forecast()
+    fc2.add(t, 1)
+    cmds3: list[PrepareCmd] = prefetch(fc2, nodes, table, policy, 8, 3)
+    k.eqi("prefetch: demand already met by a WARM replica", len(cmds3), 0)
+
+    ev: NodeReport = verified_node("node-ev", 4 * GIB, 4)
+    ev.set_cache("w1", "WARM", 0, 0, 1, 500)
+    ev.set_cache("w2", "WARM", 0, 0, 1, 900)
+    ev.set_cache("hot", "HOT", 1, 0, 1, 5000)
+    ev.set_cache("pinned", "COLD", 0, 1, 0, 9000)
+    ev.set_cache("c1", "COLD", 0, 0, 0, 100)
+    ev.set_cache("load", "LOADING", 0, 0, 0, 7000)
+    cand: list[str] = evict_candidates(ev)
+    k.eqi("evict: three candidates", len(cand), 3)
+    if len(cand) == 3:
+        k.eq("evict: oldest first", cand[0] + "," + cand[1] + "," + cand[2], "w2,w1,c1")
+
+
+# ------------------------------------------------------------------ 7. cancel / deadline
+
+def test_cancel_deadline(k: Kit) -> None:
+    d0: str = repeat_char("9", 64)
+    s: Scheduler = Scheduler(1, 8, 8)
+    n: NodeReport = verified_node("node-a", 8 * GIB, 4)
+    s.add_node(n, "ba")
+    t1: TaskSpec = infer_task("c1", "tenant-x", d0, 10, 3, 100000)
+    s.submit(t1, 0)
+    k.err("cancel: READY", s.cancel("c1", 0, 500), "ok")
+    k.eq("cancel: READY -> CANCELLED", s.state_of("c1"), "CANCELLED")
+    k.eqi("cancel: removed from queue", s.queue.size(), 0)
+    k.err("cancel: terminal refuses", s.cancel("c1", 0, 500), "LEASE_STALE/task.terminal")
+    t2: TaskSpec = infer_task("c2", "tenant-x", d0, 10, 3, 100000)
+    s.submit(t2, 0)
+    o2: list[Offer] = s.dispatch(0)
+    ids2: LeaseIds = ids_for(s, o2[0])
+    s.on_ack(ids2)
+    s.cancel("c2", 10, 500)
+    k.eq("cancel: RUNNING stays until acknowledged", s.state_of("c2"), "RUNNING")
+    k.err("cancel: CANCEL_ACK matches", s.on_cancel_ack(ids2), "ok")
+    s.on_result(ids2, False, "CANCELLED", "request.cancel", 20)
+    k.eq("cancel: terminal result -> CANCELLED", s.state_of("c2"), "CANCELLED")
+    t3: TaskSpec = infer_task("c3", "tenant-x", d0, 10, 3, 100000)
+    s.submit(t3, 30)
+    o3: list[Offer] = s.dispatch(30)
+    ids3: LeaseIds = ids_for(s, o3[0])
+    s.on_ack(ids3)
+    s.cancel("c3", 40, 500)
+    s.tick(600)
+    k.eq("cancel: cancel deadline -> CANCELLED", s.state_of("c3"), "CANCELLED")
+    k.check("cancel: reservation waits for worker cleanup", s.leases.reserved_bytes_on("node-a") > 0)
+    t4: TaskSpec = infer_task("c4", "tenant-x", d0, 10, 3, 1000)
+    s.submit(t4, 700)
+    s.tick(1000)
+    k.eq("deadline: request deadline -> EXPIRED", s.state_of("c4"), "EXPIRED")
+    t5: TaskSpec = infer_task("c5", "tenant-x", d0, 10, 3, 1000)
+    k.err("deadline: already past at submit", s.submit(t5, 1000), "TIMEOUT/deadline")
+
+
+def main() -> int:
+    k: Kit = Kit()
+    test_lease_fence(k)
+    test_admission_backpressure(k)
+    test_cache_aware_placement(k)
+    test_placement_with_modelcache(k)
+    test_retry_bounded(k)
+    test_thermal_memory_quota(k)
+    test_prefetch_evict(k)
+    test_cancel_deadline(k)
+    return k.done("test_scheduler")
+
+
+sys.exit(main())
