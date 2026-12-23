@@ -38,8 +38,12 @@ Optional bridges: `tigr_scheduler.cachebridge` (a real tigr_modelcache
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Arm]
 ```
 
-Needs local checkouts of tigr_wire and tigr_modelcache (paths are
-parameters). Not released or installed yet.
+Needs checkouts of tigr_wire and tigr_modelcache beside this one (or pass
+`-Wire` and `-ModelCache`). The wire integration test also needs the contract
+fixtures and is reported as skipped without them. The strict native run must
+end with no live allocations.
+
+Install with `daomai install tigr_scheduler-0.1.0`.
 
 ## Out of scope
 

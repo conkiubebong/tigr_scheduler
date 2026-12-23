@@ -11,7 +11,7 @@
    their claims (windows host: target VERIFIED, wire.tcp NOT_PROBED, tigr_net
    DECLARED; zflip3 phone: target BLOCKED).
 
-    daomai run --path . --path tests --path E:\\github\\tigr_wire --path E:\\github\\tigr_modelcache --path E:\\github\\tigr_modelcache\\module tests/test_wire_integration.tg E:/github/TigrAI/contracts/v1/fixtures
+    daomai run --path . --path tests --path ../tigr_wire --path ../tigr_modelcache --path ../tigr_modelcache/module tests/test_wire_integration.tg ../TigrAI/contracts/v1/fixtures
 """
 
 import fs
@@ -157,7 +157,7 @@ def test_capability_fixtures(k: Kit, fx: str) -> None:
 
 
 def main() -> int:
-    fx: str = "E:/github/TigrAI/contracts/v1/fixtures"
+    fx: str = "../TigrAI/contracts/v1/fixtures"
     if len(sys.argv) > 1:
         fx = sys.argv[1]
     k: Kit = Kit()
