@@ -4,9 +4,30 @@
   "summary": "Single-process scheduler core over tigr_wire errors and tigr_modelcache cache states.",
   "domain": "networking",
   "use_when": "Place tasks on workers by verified capability and cache state, fence stale results, and apply admission backpressure.",
-  "keywords": ["scheduler", "lease", "fence", "placement", "admission", "cache"],
-  "imports": ["tigr_scheduler"],
-  "latest": "",
-  "versions": {},
-  "verified_targets": []
+  "keywords": [
+    "scheduler",
+    "lease",
+    "fence",
+    "placement",
+    "admission",
+    "cache"
+  ],
+  "imports": [
+    "tigr_scheduler"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_scheduler/releases/download/v0.1.0/tigr_scheduler-v0.1.0.zip",
+      "sha256": "049f89b1e38648374ffa2ea9da7fb11cbf37940c7b7c804e72f00e2bff68e904",
+      "date": "2026-12-24",
+      "dependencies": {
+        "tigr_wire": "v0.1.0",
+        "tigr_modelcache": "v0.1.2"
+      }
+    }
+  },
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
